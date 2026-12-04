@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { compileLoadout, loadLoadout, type Provider } from "@studio/kits";
 import { INSTANCE, type Hub, type WorkerConn } from "./hub.ts";
 import { listProjects, readTail } from "./t3Worker.ts";
+import { readTokens } from "./tokens.ts";
 
 export interface ChatRow {
   id: string;
@@ -71,6 +72,7 @@ export class Desk {
    * "<computer>/<projectId>" for a plain chat in that project.
    */
   async start(input: { message: string; where?: string; provider?: Provider; model?: string | null }) {
+    if (this.hub.launchesPaused) throw new Error("An update is scheduled; cancel it to start a new chat.");
     const message = input.message?.trim();
     if (!message) throw new Error("say something first");
     const provider: Provider = input.provider ?? "claude";
@@ -117,6 +119,7 @@ export class Desk {
   }
 
   async send(id: string, message: string) {
+    if (this.hub.launchesPaused) throw new Error("An update is scheduled; cancel it to send more work.");
     if (!message?.trim()) throw new Error("say something first");
     const chat = this.get(id);
     await this.hub.t3(chat.worker).call("t3_thread_send", { threadId: chat.thread_id, message: message.trim(), clientRequestId: `${id}-${randomUUID()}` });
@@ -136,7 +139,19 @@ export class Desk {
     const items = read.items.map((i) => ({ type: i.type, text: i.text, title: i.title, status: i.status, by: i.createdBy, at: i.updatedAt }));
     const waiting = !!read.thread.pendingRequestCount;
     const requests = waiting ? await this.hub.openRequests(chat.worker, chat.thread_id, items) : [];
-    return { chat, status: waiting ? "waiting" : read.thread.status, items, requests, t3Url: this.hub.threadUrl(chat.worker, chat.thread_id) };
+    const tokens = await readTokens(this.hub.t3(chat.worker), chat.thread_id);
+    return { chat, status: waiting ? "waiting" : read.thread.status, items, requests, tokens, t3Url: this.hub.threadUrl(chat.worker, chat.thread_id) };
+  }
+
+  async busy() {
+    const chats = this.hub.db.prepare("SELECT worker, thread_id FROM chats").all() as Array<{ worker: string; thread_id: string }>;
+    for (const chat of chats) {
+      try {
+        const { thread } = await this.hub.t3(chat.worker).call<{ thread: { status: string } }>("t3_thread_read", { threadId: chat.thread_id, limit: 1 });
+        if (!["idle", "completed", "failed", "interrupted", "cancelled", "rolled_back"].includes(thread.status)) return true;
+      } catch { return true; } // An unreachable chat may still be running.
+    }
+    return false;
   }
 
   async respond(id: string, requestId: string, decision: string) {

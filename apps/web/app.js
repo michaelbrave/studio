@@ -3,6 +3,7 @@
 import * as office2d from "./office.js";
 import { openHire, setupHire } from "./hire.js";
 import { openChatWith, setupChat } from "./chat.js";
+import { tokenSummary } from "./tokens.js";
 
 // The 3D office (office3d.js) when WebGL works; the flat 2D one otherwise, or with ?flat.
 const office = await (async () => {
@@ -219,7 +220,8 @@ function render() {
         "li",
         {},
         h("span", {}, h("span", { class: "dot", style: `background:var(${w.online ? "--ok" : "--bad"})` }), w.name),
-        h("span", { class: "muted" }, w.online ? w.providers.map((p) => p.id).join(", ") || "no agents signed in" : w.error ?? "offline"),
+        h("span", { class: "muted", title: w.error ?? "" }, w.issue?.label ?? (w.online ? w.providers.map((p) => p.id).join(", ") || "no agents signed in" : w.error ?? "offline")),
+        !w.online || w.issue ? h("button", { type: "button", class: "ghost", onclick: (e) => repairWorker(w, e.currentTarget) }, w.local ? "Repair local T3" : w.issue?.kind === "pairing" ? "Pair again" : "Retry connection") : null,
       ),
     ),
     ...(state.workers.length ? [] : [h("li", { class: "muted" }, "No computers yet. Connect one below.")]),
@@ -544,13 +546,13 @@ async function openDetail(id) {
 
 let detailT3Url = null;
 async function renderDetail() {
-  const { attempt: a, history, messages, requests, t3Url } = await api("GET", `/api/attempts/${selected}`);
+  const { attempt: a, history, messages, requests, tokens, queueReason, t3Url } = await api("GET", `/api/attempts/${selected}`);
   detailT3Url = t3Url;
   const job = state.jobs.find((j) => j.id === a.job_id);
   $("#detail-title").replaceChildren(job?.title ?? a.id, " ", badge(a.state));
   $("#detail-agent").replaceChildren(agentCard(attemptAgent(a)));
   $("#detail-meta").textContent =
-    `${state.harnesses[a.provider]?.label ?? a.provider} @ ${a.worker}` + (a.thread_id ? ` · thread ${a.thread_id}` : "") + (a.cancel_requested ? " · cancel pending" : "");
+    `${state.harnesses[a.provider]?.label ?? a.provider} @ ${a.worker}` + (a.thread_id ? ` · thread ${a.thread_id}` : "") + (a.cancel_requested ? " · cancel pending" : "") + (queueReason ? ` · ${queueReason}` : ` · ${tokenSummary(tokens)}`);
   $("#cancel").hidden = ["stopped", "failed", "result_available"].includes(a.state) || a.cancel_requested === 1;
   const restartable = ["failed", "stopped"].includes(a.state) && a.thread_id;
   $("#detail-actions").replaceChildren(
@@ -775,6 +777,22 @@ $("#cancel").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ plan usage (bottom right)
 
+async function repairWorker(worker, button) {
+  if (!worker.local && worker.issue?.kind === "pairing") {
+    const form = $("#pair-form");
+    form.closest("details").open = true;
+    form.elements.name.value = worker.name;
+    form.elements.url.value = worker.url;
+    form.elements.code.value = "";
+    form.elements.code.focus();
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Repairing…";
+  try { await api("POST", `/api/workers/${encodeURIComponent(worker.name)}/repair`); await refresh(); }
+  catch (e) { button.textContent = e.message; button.disabled = false; }
+}
+
 let usageOpen = localStorage.getItem("studio.usage.open") !== "0";
 let usage = [];
 const until = (iso) => {
@@ -799,7 +817,9 @@ function renderUsage() {
   if (!usage.length) return;
   const rows = usage.map((u) => {
     // The tightest window is what limits you right now.
-    const tight = u.windows.reduce((x, w) => (w.usedPercent > x.usedPercent ? w : x), u.windows[0]);
+    const expired = (w) => w.resetsAt && Date.parse(w.resetsAt) <= Date.now();
+    const fresh = u.windows.filter((w) => !expired(w));
+    const tight = fresh.reduce((x, w) => (!x || w.usedPercent > x.usedPercent ? w : x), null);
     const left = (w) => Math.max(0, Math.round(100 - w.usedPercent));
     const level = (w) => (left(w) <= 10 ? "low" : left(w) <= 30 ? "mid" : "ok");
     const bar = (w) =>
@@ -807,14 +827,14 @@ function renderUsage() {
         "div",
         { class: "usage-win", title: `${w.label}: ${Math.round(w.usedPercent)}% used${w.resetsAt ? `, resets in ${until(w.resetsAt)}` : ""}` },
         h("span", { class: "usage-wlabel" }, w.label),
-        h("span", { class: "usage-bar" }, h("i", { class: level(w), style: `width:${left(w)}%` })),
-        h("span", { class: "usage-num" }, `${left(w)}%`),
-        h("span", { class: "muted usage-reset" }, w.resetsAt ? until(w.resetsAt) : ""),
+        h("span", { class: "usage-bar" }, expired(w) ? null : h("i", { class: level(w), style: `width:${left(w)}%` })),
+        h("span", { class: "usage-num" }, expired(w) ? "—" : `${left(w)}%`),
+        h("span", { class: "muted usage-reset" }, expired(w) ? "Refreshing…" : w.resetsAt ? until(w.resetsAt) : ""),
       );
     return h(
       "div",
       { class: "usage-row" },
-      h("div", { class: "usage-head" }, h("span", { class: "dot", style: `background:${u.color}` }), h("strong", {}, u.label), h("span", { class: `usage-left ${level(tight)}` }, `${left(tight)}% left`)),
+      h("div", { class: "usage-head", title: `Last provider reading: ${u.checkedAt}` }, h("span", { class: "dot", style: `background:${u.color}` }), h("strong", {}, u.label), h("span", { class: `usage-left ${tight ? level(tight) : ""}` }, fresh.length !== u.windows.length ? "Refreshing…" : `${left(tight)}% left`)),
       usageOpen ? u.windows.map(bar) : null,
     );
   });
@@ -825,7 +845,77 @@ function renderUsage() {
   );
 }
 
+let updateAvailable = false;
+let watchingUpdate = false;
+const updateButton = $("#check-update");
+const updateStatus = $("#update-status");
+const updateIdle = $("#update-idle");
+const updateCancel = $("#update-cancel");
+async function checkUpdate() {
+  updateButton.disabled = true;
+  try {
+    const result = await api("GET", "/api/update");
+    updateAvailable = result.available && !result.blocked && !result.running;
+    updateIdle.hidden = !updateAvailable || result.scheduled;
+    updateCancel.hidden = !result.scheduled;
+    watchingUpdate = result.scheduled || result.running;
+    updateButton.textContent = updateAvailable ? "Update available — update now?" : "Check for updates";
+    updateStatus.textContent = result.running ? "Update running…" : result.scheduled ? "Update scheduled; new jobs will wait. Active chats and approvals must finish first." : result.blocked ?? (result.available ? "" : "Studio is up to date.");
+  } catch (e) { updateStatus.textContent = `Update check failed: ${e.message}`; }
+  finally { updateButton.disabled = false; }
+}
+async function applyUpdate() {
+  if (!updateAvailable) return checkUpdate();
+  updateButton.disabled = true;
+  try {
+    const result = await api("POST", "/api/update", { when: "now" });
+    updateStatus.textContent = result.message;
+    updateButton.textContent = "Show update progress";
+    updateAvailable = false;
+    watchingUpdate = true;
+    updateIdle.hidden = true;
+    updateButton.onclick = async () => {
+      try { updateStatus.textContent = (await api("GET", "/api/update/log")).text; }
+      catch { updateStatus.textContent = "Studio is restarting. Reload this page shortly."; }
+    };
+  } catch (e) { updateStatus.textContent = e.message; }
+  finally { updateButton.disabled = false; }
+};
+updateButton.onclick = applyUpdate;
+updateIdle.onclick = async () => {
+  updateIdle.disabled = true;
+  try {
+    updateStatus.textContent = (await api("POST", "/api/update", { when: "idle" })).message;
+    updateIdle.hidden = true;
+    updateCancel.hidden = false;
+    watchingUpdate = true;
+  } catch (e) { updateStatus.textContent = e.message; }
+  finally { updateIdle.disabled = false; }
+};
+updateCancel.onclick = async () => {
+  try { await api("POST", "/api/update/cancel"); await checkUpdate(); }
+  catch (e) { updateStatus.textContent = e.message; }
+};
+void checkUpdate();
+setInterval(async () => {
+  if (!watchingUpdate) return;
+  try {
+    const status = await api("GET", "/api/update/status");
+    updateCancel.hidden = !status.scheduled;
+    if (status.scheduled) return;
+    updateStatus.textContent = status.running ? "Updating Studio; it may restart…" : (await api("GET", "/api/update/log")).text;
+    if (!status.running) {
+      watchingUpdate = false;
+      updateAvailable = false;
+      updateButton.textContent = "Check for updates";
+      updateButton.onclick = applyUpdate;
+      updateIdle.hidden = true;
+    }
+  } catch { updateStatus.textContent = "Waiting for Studio to reconnect after the update…"; }
+}, 5000);
+
 await refresh();
 setInterval(refresh, 2000);
 void loadUsage();
 setInterval(loadUsage, 60_000);
+setInterval(renderUsage, 1000);

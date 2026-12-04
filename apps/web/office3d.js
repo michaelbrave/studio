@@ -8,6 +8,8 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "/vendor/three/OrbitControls.js";
+import { readOfficeView, writeOfficeView } from "./office-state.js";
+import { recordActivity, activityItems } from "./activity.js";
 
 const FLOOR_GAP = 7;
 const ROOM_W = 14;
@@ -231,7 +233,10 @@ let current = null;
 let visible = false;
 let raf = null;
 let lastFrame = 0;
-let selectedFloor = null;
+const savedView = readOfficeView(localStorage);
+let viewRestored = false;
+let selectedFloor = savedView?.floor ?? null;
+let saveTimer;
 let hovered = null;
 let popoverFor = null;
 let night = localStorage.getItem("studio.night") === "1";
@@ -277,6 +282,11 @@ export function mountOffice(el, opts) {
   controls.maxPolarAngle = 1.3;
   controls.autoRotateSpeed = 0.6;
   controls.addEventListener("change", kick);
+  controls.addEventListener("change", () => {
+    if (!viewRestored || !userMoved || tween || controls.autoRotate) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveView, 200);
+  });
   controls.addEventListener("start", () => {
     stopTour();
     userMoved = true;
@@ -554,10 +564,22 @@ function syncFloors() {
     paintBoard(f, fl.worker);
     f.online = fl.online;
   }
-  if (selectedFloor === null || !floors.has(selectedFloor)) {
+  if (!viewRestored || selectedFloor === null || !floors.has(selectedFloor)) {
     const waiting = current.agents.find((a) => a.pose === "waiting");
-    selectedFloor = waiting?.floor ?? current.floors.find((f) => f.local)?.worker ?? current.floors[0]?.worker ?? null;
-    resetCamera(true);
+    if (!viewRestored && savedView && floors.has(savedView.floor)) {
+      selectedFloor = savedView.floor;
+      controls.target.fromArray(savedView.target);
+      camera.position.fromArray(savedView.position);
+      camera.zoom = savedView.zoom;
+      userMoved = savedView.manual;
+      camera.updateProjectionMatrix();
+      controls.update();
+      placeSun(floorY(selectedFloor));
+    } else {
+      selectedFloor = waiting?.floor ?? current.floors.find((f) => f.local)?.worker ?? current.floors[0]?.worker ?? null;
+      resetCamera(true);
+    }
+    viewRestored = selectedFloor !== null;
   }
   for (const [name, f] of floors) f.group.visible = name === selectedFloor;
 }
@@ -803,7 +825,7 @@ const bubbleCache = new Map();
 function bubbleTexture(bubble, pose) {
   const key = `${bubble}|${pose}`;
   if (bubbleCache.has(key)) return bubbleCache.get(key);
-  const color = bubble === "bars" ? "#14b8a6" : bubble === "idea" ? "#6366f1" : POSE[pose]?.color ?? "#94a3b8";
+  const color = bubble === "bars" ? "#14b8a6" : bubble === "idea" ? "#eab308" : POSE[pose]?.color ?? "#94a3b8";
   const t = canvasTexture(128, 128, (g) => {
     g.shadowColor = "rgba(0,0,0,0.25)";
     g.shadowBlur = 8;
@@ -1252,6 +1274,11 @@ function animate(t) {
 
 // ------------------------------------------------------------------ camera
 
+function saveView() {
+  if (!selectedFloor || controls.autoRotate) return;
+  writeOfficeView(localStorage, { floor: selectedFloor, position: camera.position.toArray(), target: controls.target.toArray(), zoom: camera.zoom, manual: userMoved });
+}
+
 /**
  * The view that fits the room into the frame: as large as fits under the top bar, with the
  * building's left edge against the left of the frame so the room gets the space on the right.
@@ -1281,9 +1308,9 @@ function fittedView(y) {
   // Room for the top bar and the activity panel; a small margin elsewhere (in NDC: 2 = full frame).
   const left = -1 + (2 * 10) / W, right = 1 - (2 * 10) / W, top = 1 - (2 * 58) / H, bottom = -1 + (2 * 14) / H;
   const zoom = Math.min(controls.maxZoom, Math.max(controls.minZoom, Math.min((right - left) / (maxX - minX), (top - bottom) / (maxY - minY))));
-  // Shift so the left edge sits on the left margin and the room is centred top to bottom.
-  const dx = left - minX * zoom;
-  const dy = (top + bottom) / 2 - ((minY + maxY) / 2) * zoom;
+  // Centre horizontally; leave a little more space above than below the office.
+  const dx = (left + right) / 2 - ((minX + maxX) / 2) * zoom;
+  const dy = (top + bottom) / 2 - 0.12 * Math.max(0, top - bottom - (maxY - minY) * zoom) - ((minY + maxY) / 2) * zoom;
   const halfW = (probe.right - probe.left) / 2 / zoom, halfH = (probe.top - probe.bottom) / 2 / zoom;
   const rightV = new THREE.Vector3().setFromMatrixColumn(probe.matrixWorld, 0);
   const upV = new THREE.Vector3().setFromMatrixColumn(probe.matrixWorld, 1);
@@ -1353,7 +1380,7 @@ function stepTween(now) {
     camera.zoom = tween.fromZ + (tween.toZ - tween.fromZ) * e;
     camera.updateProjectionMatrix();
   }
-  if (k >= 1) tween = null;
+  if (k >= 1) { tween = null; saveView(); }
   return true;
 }
 
@@ -1858,12 +1885,17 @@ function renderHud() {
   renderAttention();
 
   hud.activity.replaceChildren(esc("div", "o3-head", "Activity"));
-  const items = activityLog.slice(0, 6);
+  const items = activityItems(activityLog, current.agents);
   if (!items.length) hud.activity.append(esc("div", "o3-none", "Changes show up here as they happen"));
   for (const it of items) {
-    const row = esc("div", "o3-act");
-    row.append(esc("span", "o3-time", it.time), esc("b", "", it.who), ` · ${it.what}`);
-    if (it.id) row.addEventListener("click", () => agents.has(it.id) && focusAgent(it.id));
+    const actionable = it.id && agents.has(it.id);
+    const row = esc(actionable ? "button" : "div", "o3-act");
+    row.title = `${it.who} · ${it.what}${it.count > 1 ? ` (${it.count} times)` : ""}`;
+    row.append(esc("span", "o3-time", it.time), esc("b", "", it.who), ` · ${it.what}${it.count > 1 ? ` ×${it.count}` : ""}`);
+    if (actionable) row.addEventListener("click", () => {
+      focusAgent(it.id);
+      if (["waiting", "failed", "done", "unknown"].includes(it.pose) && !it.id.startsWith("staff:")) onSelect(it.id);
+    });
     hud.activity.append(row);
   }
 }
@@ -1877,7 +1909,7 @@ function logChanges(prev, next) {
   const before = new Map((prev?.agents ?? []).map((a) => [a.attemptId, a]));
   const after = new Map(next.agents.map((a) => [a.attemptId, a]));
   const now = clock();
-  const add = (a, what) => activityLog.unshift({ time: now, who: a.name ?? a.roleTitle, what, id: a.attemptId });
+  const add = (a, what) => recordActivity(activityLog, { time: now, at: Date.now(), who: a.name ?? a.roleTitle, what, id: a.attemptId, pose: a.pose });
   // A staff member taking a job, or finishing one, changes id but is the same person.
   const staffBefore = new Set((prev?.agents ?? []).map((a) => a.staff).filter(Boolean));
   const staffAfter = new Set(next.agents.map((a) => a.staff).filter(Boolean));
@@ -1890,7 +1922,7 @@ function logChanges(prev, next) {
   }
   for (const [id, b] of before) {
     if (after.has(id) || (b.staff && staffAfter.has(b.staff))) continue;
-    activityLog.unshift({ time: now, who: b.name ?? b.roleTitle, what: b.staff ? "left the studio" : "went home", id: null });
+    recordActivity(activityLog, { time: now, at: Date.now(), who: b.name ?? b.roleTitle, what: b.staff ? "left the studio" : "went home", id: null });
   }
   activityLog.length = Math.min(activityLog.length, 40);
 }

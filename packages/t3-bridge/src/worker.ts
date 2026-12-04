@@ -94,6 +94,7 @@ export class T3Worker {
   }
 
   async close() {
+    this.rpc?.close();
     await this.client.close();
   }
 }

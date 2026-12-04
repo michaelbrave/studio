@@ -2,7 +2,7 @@
 // bash, bin/studio.cmd for Windows) find a new enough Node and run this file.
 
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createSocket } from "node:dgram";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -60,6 +60,7 @@ const HELP = `studio: run Studio on this machine. T3 Code (the local worker) run
   studio service status  also: start, stop, restart, logs (Linux)
   studio pair <name> <address> <code>   add another machine's T3 as a worker
   studio doctor          check Node, T3, agent CLIs, ports and pairing
+  studio repair-local    start local T3 if needed and repair Studio's pairing
   studio update          pull the latest Studio, reinstall packages, restart
   studio open            open Studio in the browser
   studio test            run the test suite and the type check
@@ -162,7 +163,18 @@ function writeSettings(s: HubSettings) {
 /** Sign the hub in to the T3 on this machine as worker "local", once. We're on the same machine
  *  as T3, so we can mint the pairing code ourselves instead of asking you to copy one. */
 async function pairLocal() {
-  if (existsSync(join(STUDIO_HOME, "workers", "local.json"))) return;
+  if (existsSync(join(STUDIO_HOME, "workers", "local.json"))) {
+    const { T3Worker } = await import("@studio/t3-bridge");
+    try {
+      const worker = await T3Worker.connect("local");
+      try {
+        await worker.listTools();
+        if (!worker.rpc) throw new Error("Local pairing needs RPC access");
+        await worker.rpc.call("server.getConfig", {});
+        return;
+      } finally { await worker.close(); }
+    } catch { say("Local T3 sign-in expired or failed; pairing again..."); }
+  }
   say("Pairing this machine's T3 with Studio as worker 'local'...");
   let code: string;
   try {
@@ -790,6 +802,22 @@ switch (cmd) {
   case "doctor":
     await doctor();
     break;
+  case "repair-local": {
+    if (SUPPORT) die("Repair the connection from the main Studio.");
+    if (!(await up(T3_URL))) {
+      mkdirSync(STATE_DIR, { recursive: true });
+      const fd = openSync(join(STATE_DIR, "t3.log"), "a");
+      const child = spawn(t3(), ["serve", "--host", T3_HOST, "--port", String(T3_PORT), "--no-browser"], {
+        cwd: homedir(), detached: true, windowsHide: true, stdio: ["ignore", fd, fd],
+      });
+      try { await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); }); }
+      finally { closeSync(fd); }
+      child.unref();
+      if (!(await waitFor(T3_URL, 60))) die("T3 did not start; check studio logs.");
+    }
+    await pairLocal();
+    break;
+  }
   case "update":
     await update();
     break;

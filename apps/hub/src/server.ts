@@ -1,6 +1,8 @@
 // npm run hub — the hub's HTTP API and the Studio web UI, on one port.
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { STUDIO_HOME } from "@studio/t3-bridge";
@@ -11,6 +13,7 @@ import { Desk } from "./desk.ts";
 import { handleMcp, mcpToken } from "./mcp.ts";
 import { readNotifyConfig } from "./notify.ts";
 import { Vault } from "./vault.ts";
+import { checkUpdate, startUpdate, updateLog, updateScheduled, scheduleUpdate, cancelScheduledUpdate, updateRunning, recordUpdateError } from "./updates.ts";
 
 const settings = await readSettings(STUDIO_HOME);
 const PORT = Number(process.env.STUDIO_PORT ?? 4600);
@@ -26,11 +29,43 @@ const notify = await readNotifyConfig(STUDIO_HOME);
 const hub = new Hub(openDb(join(STUDIO_HOME, "hub.db")), { roles: join(ROOT, "roles"), kits: join(ROOT, "kits"), home: STUDIO_HOME }, vault, notify);
 console.log(notify ? `Notifications: ${notify.url}` : "Notifications: off (no notify.json)");
 await hub.loadWorkers();
+hub.launchesPaused = await updateScheduled(STUDIO_HOME);
 await hub.tick().catch((e) => console.error("startup reconcile failed:", e));
 
 const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unknown>> = {
   "GET /api/state": () => hub.state(),
+  "GET /api/update": async () => ({ ...await checkUpdate(ROOT), scheduled: await updateScheduled(STUDIO_HOME), running: updateRunning() }),
+  "POST /api/update": async (b) => {
+    if (b.when === "idle") {
+      const result = await scheduleUpdate(ROOT, STUDIO_HOME);
+      hub.launchesPaused = true;
+      return result;
+    }
+    if (b.when !== "now") throw new Error("Choose update now or when agents finish.");
+    hub.launchesPaused = true;
+    try {
+      const result = await startUpdate(ROOT, STUDIO_HOME);
+      await cancelScheduledUpdate(STUDIO_HOME);
+      return result;
+    }
+    finally { hub.launchesPaused = updateRunning() || await updateScheduled(STUDIO_HOME); }
+  },
+  "POST /api/update/cancel": async () => {
+    if (updateRunning()) throw new Error("The update has already started; it can no longer be cancelled.");
+    const result = await cancelScheduledUpdate(STUDIO_HOME);
+    hub.launchesPaused = updateRunning();
+    return result;
+  },
+  "GET /api/update/log": () => updateLog(STUDIO_HOME),
+  "GET /api/update/status": async () => ({ scheduled: await updateScheduled(STUDIO_HOME), running: updateRunning() }),
   "POST /api/workers": (b) => hub.pairWorker(b.name, b.url, b.code),
+  "POST /api/workers/([\\w-]+)/browser-link": (b, m) => hub.browserLink(m[1]!, b.thread),
+  "POST /api/workers/([\\w-]+)/repair": async (_, m) => {
+    const worker = hub.workers.get(m[1]!);
+    if (!worker) throw new Error("Unknown computer");
+    if (worker.local) await promisify(execFile)(process.execPath, [join(ROOT, "bin/studio.ts"), "repair-local"], { cwd: ROOT, timeout: 90_000, windowsHide: true });
+    return hub.reconnect(worker.name);
+  },
   "GET /api/hire/options": () => hub.hireOptions(),
   "POST /api/staff": (b) => hub.hire(b),
   "POST /api/staff/([\\w-]+)/fire": (_, m) => hub.fire(m[1]!),
@@ -115,7 +150,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 }
 
 function json(res: ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
 }
 
 createServer((req, res) => void handle(req, res)).listen(PORT, HOST, () => {
@@ -128,6 +163,19 @@ setInterval(() => {
   ticking = true;
   hub
     .tick()
+    .then(async () => {
+      const scheduled = await updateScheduled(STUDIO_HOME);
+      hub.launchesPaused = scheduled || updateRunning();
+      if (!scheduled || updateRunning() || hub.busy() || await desk.busy()) return;
+      if (!await updateScheduled(STUDIO_HOME) || hub.busy()) return;
+      try {
+        await startUpdate(ROOT, STUDIO_HOME);
+      } catch (e) { await recordUpdateError(STUDIO_HOME, e); }
+      finally {
+        await cancelScheduledUpdate(STUDIO_HOME);
+        hub.launchesPaused = updateRunning();
+      }
+    })
     .catch((e) => console.error("reconcile failed:", e))
     .finally(() => (ticking = false));
 }, TICK_MS);

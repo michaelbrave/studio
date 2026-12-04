@@ -11,6 +11,10 @@
 <header>
   <h1>Studio</h1>
   <span id="status" class="muted"></span>
+  <button id="check-update" type="button">Check for updates</button>
+  <button id="update-idle" type="button" hidden>Update when agents finish</button>
+  <button id="update-cancel" type="button" hidden>Cancel scheduled update</button>
+  <span id="update-status" class="muted small" role="status"></span>
 </header>
 
 <main>
@@ -25,6 +29,7 @@
     <details class="side-section" id="computers-box">
       <summary><h2>Computers</h2> <span id="workers-summary" class="muted small"></span></summary>
       <ul id="workers" class="list"></ul>
+      <p class="muted small">Studio pairs with local T3 automatically at startup. “Open in T3” signs your browser in automatically. If a connection expires, use its repair or pairing control above. To pair another computer manually, run <code>t3 auth pairing create</code> there and enter the fresh code below.</p>
       <details>
         <summary>Connect a computer</summary>
         <p class="muted small">A computer running T3 that agents can work on. On it, run <code>t3 serve --host 0.0.0.0 --port 3773</code> and copy the pairing code it prints (or install Studio there and run <code>studio join</code>).</p>

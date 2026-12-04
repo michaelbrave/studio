@@ -130,6 +130,11 @@ export function openDb(path = ":memory:"): DatabaseSync {
       at INTEGER NOT NULL,
       PRIMARY KEY (attempt_id, category)
     );
+    CREATE TABLE IF NOT EXISTS pending_launches (
+      attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+      setup TEXT NOT NULL,
+      capacity_wait INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS chats (
       id TEXT PRIMARY KEY,
       worker TEXT NOT NULL,

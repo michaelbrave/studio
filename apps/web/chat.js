@@ -2,6 +2,8 @@
 // "Studio desk" chats run the Studio Manager, which can hire staff, set up projects and computers,
 // and hand out jobs. A chat in a project is a plain T3 chat in that project's folder.
 
+import { tokenSummary } from "./tokens.js";
+
 const SUGGESTIONS = [
   "Hire my first agent",
   "Set up a new project for me",
@@ -225,6 +227,7 @@ function conversation() {
   const status =
     view.status === "waiting" ? "Waiting for you" : BUSY.has(view.status) ? "Working…" : view.status === "failed" ? "The last turn failed" : null;
   if (status) out.push(h("div", { class: `chat-status${view.status === "waiting" ? " warn" : ""}` }, status));
+  out.push(h("div", { class: "muted small" }, tokenSummary(view.tokens)));
   return h("div", { class: "chat-log" }, out.length ? out : h("p", { class: "muted" }, "Starting…"));
 }
 

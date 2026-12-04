@@ -27,6 +27,8 @@ import { sameFolder } from "./desk.ts";
 import { listProjects, readTail, t3WorkerPort } from "./t3Worker.ts";
 import type { Vault } from "./vault.ts";
 import { Workflow } from "./workflow.ts";
+import { connectionIssue } from "./connections.ts";
+import { readTokens } from "./tokens.ts";
 
 /** Studio runtime name → T3 provider instance id. */
 export const INSTANCE: Record<Provider, string> = { claude: "claudeAgent", codex: "codex", opencode: "opencode" };
@@ -49,6 +51,7 @@ export interface WorkerConn {
   local: boolean;
   t3?: T3Worker;
   error?: string;
+  issue?: ReturnType<typeof connectionIssue>;
   models: Record<string, string[]>;
   /** T3's id for this machine; with the worker's address it makes links into T3's own UI. */
   environmentId?: string;
@@ -66,6 +69,8 @@ export interface UsageWindow {
 export const ACTIVE_STATES = ["queued", "preparing", "running", "awaiting_input", "capacity_paused", "status_unknown"] as const;
 
 export class Hub {
+  launchesPaused = false;
+  private draining = false;
   readonly db: DatabaseSync;
   readonly dispatcher: Dispatcher;
   readonly workflow: Workflow;
@@ -88,6 +93,7 @@ export class Hub {
   private liveness: { at: number; workers: Array<{ name: string; online: boolean }> } = { at: 0, workers: [] };
   /** Plan usage per harness, read from each machine's T3 at most once a minute. */
   private usageCache: { at: number; data: UsageReport } | null = null;
+  private usagePending: Promise<UsageReport> | null = null;
 
   constructor(db: DatabaseSync, dirs: { roles: string; kits: string; home?: string }, vault: Vault, notify: NotifyConfig | null = null) {
     this.db = db;
@@ -126,21 +132,52 @@ export class Hub {
         "orchestrator_capabilities",
       );
       for (const p of caps.providers) conn.models[p.providerInstanceId] = p.models.map((m) => (typeof m === "string" ? m : m.id));
+      if (conn.t3.rpc) await conn.t3.rpc.call("server.getConfig", {});
       this.ports[name] = t3WorkerPort(conn.t3);
       conn.environmentId = await conn.t3
         .call<{ environmentId?: string }>("t3_environment_read")
         .then((e) => e.environmentId, () => undefined);
     } catch (e) {
       conn.error = (e as Error).message;
+      conn.issue = connectionIssue(e, conn.local);
+      delete this.ports[name];
+      await conn.t3?.close().catch(() => {});
+      conn.t3 = undefined;
     }
     return conn;
   }
 
-  /** Where a thread opens in T3's own web UI (the same page T3 shows), or null if unknown. */
+  async reconnect(name: string) {
+    const previous = this.workers.get(name);
+    if (!previous) throw new Error(`unknown worker ${name}`);
+    previous.t3?.rpc?.close();
+    await previous.t3?.close().catch(() => {});
+    const conn = await this.connect(name);
+    if (conn.error) throw new Error(conn.issue?.label ?? conn.error);
+    this.usageCache = null;
+    return { ok: true };
+  }
+
+  /** Open through Studio so each browser gets its own one-time T3 sign-in. */
   threadUrl(worker: string, threadId: string | null): string | null {
     const conn = this.workers.get(worker);
-    if (!conn?.environmentId || !threadId) return null;
-    return `${new URL(conn.url).origin}/${encodeURIComponent(conn.environmentId)}/${encodeURIComponent(threadId)}`;
+    if (!conn || !threadId) return null;
+    return `/t3-open.html?${new URLSearchParams({ worker, thread: threadId })}`;
+  }
+
+  async browserLink(worker: string, threadId: string) {
+    if (typeof threadId !== "string" || !threadId.trim() || threadId.length > 512) throw new Error("Choose a T3 thread to open.");
+    const conn = this.workers.get(worker);
+    if (!conn?.t3?.rpc) throw new Error("This computer needs a working Studio pairing. Use its repair or pairing control in Studio first.");
+    const environmentId = conn.environmentId ?? (await conn.t3.call<{ environmentId: string }>("t3_environment_read")).environmentId;
+    if (!environmentId) throw new Error("T3 did not identify its environment. Retry the computer's connection in Studio.");
+    const url = new URL(`/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`, new URL(conn.url).origin);
+    if (!["http:", "https:"].includes(url.protocol)) throw new Error("This T3 computer needs an HTTP or HTTPS address.");
+    const { credential } = await conn.t3.rpc.post<{ credential: string }>("/api/auth/pairing-token", { label: "Studio browser" });
+    if (typeof credential !== "string" || !credential.trim()) throw new Error("T3 did not return a browser pairing code. Repair the computer's connection in Studio.");
+    // T3 consumes this bootstrap credential and scrubs the fragment; never send the hub's token.
+    url.hash = new URLSearchParams({ token: credential }).toString();
+    return { url: url.href };
   }
 
   /** Hired staff with a job on right now. */
@@ -230,14 +267,18 @@ export class Hub {
         const conn = this.workers.get(w.name)!;
         let projects: Array<{ id: string; title: string; workspaceRoot: string; desk?: boolean }> = [];
         let error = conn.error ?? null;
+        let issue = conn.issue ?? null;
         if (conn.t3) {
           // The project list doubles as the liveness check: a worker is online if it answers.
           try {
             projects = await listProjects<(typeof projects)[number]>(conn.t3);
+            error = null;
+            issue = conn.t3.rpc ? null : { kind: "pairing", label: "Pair again to enable usage and approval controls" };
             const desk = this.deskDir;
             if (conn.local && desk) projects = projects.map((p) => (sameFolder(p.workspaceRoot, desk) ? { ...p, desk: true } : p));
           } catch (e) {
             error = (e as Error).message;
+            issue = connectionIssue(e, conn.local);
           }
         }
         return {
@@ -246,6 +287,7 @@ export class Hub {
           local: conn.local,
           online: conn.t3 !== undefined && error === null,
           error,
+          issue,
           providers: Object.entries(conn.models)
             .filter(([id]) => Object.values(INSTANCE).includes(id))
             .map(([id, models]) => ({ id, models })),
@@ -400,23 +442,57 @@ export class Hub {
       staff: member?.name ?? null,
     });
 
-    const setup: LaunchSetup = {
+    const setup = {
       instanceId,
       ...(model ? { model } : {}),
       runtimeMode: dry.runtimeMode,
       ...(input.baseRef ? { baseRef: input.baseRef } : {}),
-      ...(input.workspace === "root"
-        ? // The project's own checkout gets no Kit files; the role's rules travel in the brief.
-          { workspace: "root" as const }
-        : {
-            prepare: async (worktree: string) => {
-              await this.deliverKit(conn, { loadout, provider, memoryBrief, staff, worktree });
-              this.db.prepare("UPDATE attempts SET worktree_path = ? WHERE id = ?").run(worktree, attemptId);
-            },
-          }),
+      workspace: input.workspace ?? "worktree",
+      loadout, provider, memoryBrief, staff,
     };
-    void this.dispatcher.launch(attemptId, setup);
+    this.db.prepare("INSERT INTO pending_launches (attempt_id, setup) VALUES (?, ?)").run(attemptId, JSON.stringify(setup));
+    void this.launchQueued().catch((e) => console.error("queue check failed:", e));
     return { jobId, attemptId };
+  }
+
+  /** Running jobs block a deferred update; queued jobs can wait safely across the restart. */
+  busy() {
+    return Boolean(this.db.prepare("SELECT 1 FROM attempts WHERE state NOT IN ('queued', 'stopped', 'failed', 'result_available') LIMIT 1").get());
+  }
+
+  async launchQueued() {
+    if (this.draining || this.launchesPaused) return;
+    this.draining = true;
+    try {
+      this.db.prepare("DELETE FROM pending_launches WHERE attempt_id IN (SELECT id FROM attempts WHERE thread_id IS NOT NULL OR state IN ('stopped','failed','result_available'))").run();
+      const queued = this.db.prepare("SELECT a.*, p.setup, p.capacity_wait FROM pending_launches p JOIN attempts a ON a.id = p.attempt_id WHERE a.state = 'queued' ORDER BY a.created_at").all() as unknown as Array<Attempt & { setup: string; capacity_wait: number }>;
+      if (!queued.length) return;
+      const usage = await this.usage();
+      for (const a of queued) {
+        if (this.launchesPaused) break;
+        const conn = this.workers.get(a.worker);
+        if (!conn?.t3) continue;
+        const report = usage.find((u) => u.harness === a.provider && (u.worker === a.worker || u.workers?.includes(a.worker)));
+        const exhausted = report?.windows.some((w) => w.usedPercent >= 100);
+        if (exhausted && !a.capacity_wait) {
+          this.db.prepare("UPDATE pending_launches SET capacity_wait = 1 WHERE attempt_id = ?").run(a.id);
+          this.note(a, "queued until the provider confirms usage capacity is available");
+        }
+        if (exhausted || (a.capacity_wait && !capacityAvailable(report))) continue;
+        // A cancellation may have arrived while usage was being refreshed.
+        if (this.dispatcher.get(a.id).state !== "queued") continue;
+        const saved = JSON.parse(a.setup) as LaunchSetup & {
+          loadout: Awaited<ReturnType<typeof loadLoadout>>; provider: Provider; memoryBrief: string;
+          staff?: { name: string; soulOverride?: string };
+        };
+        const { loadout, provider, memoryBrief, staff, ...setup } = saved;
+        if (setup.workspace !== "root") setup.prepare = async (worktree) => {
+          await this.deliverKit(conn, { loadout, provider, memoryBrief, staff, worktree });
+          this.db.prepare("UPDATE attempts SET worktree_path = ? WHERE id = ?").run(worktree, a.id);
+        };
+        void this.dispatcher.launch(a.id, setup).catch((e) => console.error("queued launch failed:", e));
+      }
+    } finally { this.draining = false; }
   }
 
   /** Write the Role and Kits into a worktree, in the harness's own format. */
@@ -458,6 +534,7 @@ export class Hub {
    * to carry on where it stopped. The Attempt is watched again from here.
    */
   async restart(attemptId: string, note?: string) {
+    if (this.launchesPaused) throw new Error("An update is scheduled; cancel it before restarting work.");
     const a = this.dispatcher.get(attemptId);
     if (!["failed", "stopped", "status_unknown"].includes(a.state)) throw new Error(`this agent is ${a.state.replace("_", " ")}, not stopped or failed`);
     if (!a.thread_id) throw new Error("this attempt never started a thread; start the job again instead");
@@ -502,17 +579,23 @@ export class Hub {
   /** How much of each harness's plan is used: T3 reads the providers' own limits (session, weekly). */
   async usage(): Promise<UsageReport> {
     if (this.usageCache && Date.now() - this.usageCache.at < 60_000) return this.usageCache.data;
-    const data = await this.readUsage();
-    this.usageCache = { at: Date.now(), data };
-    return data;
+    if (!this.usagePending) {
+      this.usagePending = this.readUsage().then((data) => {
+        this.usageCache = { at: Date.now(), data };
+        return data;
+      }).finally(() => { this.usagePending = null; });
+    }
+    return this.usagePending;
   }
 
   private async readUsage(): Promise<UsageReport> {
     type Limits = { checkedAt: string; credentialFingerprint?: string; windows: Array<UsageWindow & { resetsAt?: string }>; unavailable?: { reason: string } };
     const out: UsageReport = [];
-    const seen = new Set<string>();
+    const seen = new Map<string, UsageReport[number]>();
     for (const conn of this.workers.values()) {
       if (!conn.t3?.rpc) continue;
+      // getConfig alone returns cached limits, including windows that have already reset.
+      await conn.t3.rpc.call("server.refreshProviders", { refreshModels: false }).catch(() => null);
       const config = await conn.t3.rpc
         .call<{ providers?: Array<{ instanceId?: string; providerInstanceId?: string; usageLimits?: Limits }> }>("server.getConfig", {})
         .catch(() => null);
@@ -523,16 +606,19 @@ export class Hub {
         if (!harness || !limits || limits.unavailable || !limits.windows.length) continue;
         // The same account signed in on two machines is one plan; show it once.
         const key = `${harness}|${limits.credentialFingerprint ?? conn.name}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
+        const previous = seen.get(key);
+        if (previous) { previous.workers!.push(conn.name); continue; }
+        const report = {
           harness,
           label: HARNESSES[harness].label,
           color: HARNESSES[harness].color,
           worker: conn.name,
+          workers: [conn.name],
           windows: limits.windows.map((w) => ({ label: w.label, kind: w.kind, usedPercent: w.usedPercent, resetsAt: w.resetsAt ?? null })),
           checkedAt: limits.checkedAt,
-        });
+        };
+        seen.set(key, report);
+        out.push(report);
       }
     }
     return out;
@@ -589,7 +675,11 @@ export class Hub {
       messages = read.items.map((i) => ({ type: i.type, text: i.text, title: i.title, status: i.status, by: i.createdBy, at: i.updatedAt }));
       if (a.state === "awaiting_input") requests = await this.openRequests(a.worker, a.thread_id, messages);
     }
-    return { attempt: a, history: this.dispatcher.history(attemptId), messages, requests, t3Url: this.threadUrl(a.worker, a.thread_id) };
+    const worker = this.workers.get(a.worker)?.t3;
+    const tokens = worker && a.thread_id ? await readTokens(worker, a.thread_id) : null;
+    const held = this.db.prepare("SELECT capacity_wait FROM pending_launches WHERE attempt_id = ?").get(a.id) as { capacity_wait: number } | undefined;
+    const queueReason = a.state !== "queued" ? null : this.launchesPaused ? "Waiting for the scheduled update" : held?.capacity_wait ? "Waiting for fresh provider data confirming usage capacity" : "Waiting for a connection and launch check";
+    return { attempt: a, history: this.dispatcher.history(attemptId), messages, requests, tokens, queueReason, t3Url: this.threadUrl(a.worker, a.thread_id) };
   }
 
   /** Approvals and questions the agent is blocked on. Read over RPC: MCP does not list approvals. */
@@ -637,6 +727,7 @@ export class Hub {
   /** One reconciliation pass over open Attempts; removes Kit overlays from finished ones. */
   async tick(): Promise<void> {
     await this.dispatcher.reconcileAll();
+    await this.launchQueued();
     const finished = this.db
       .prepare("SELECT * FROM attempts WHERE worktree_path IS NOT NULL AND state IN ('stopped', 'failed', 'result_available')")
       .all() as unknown as Attempt[];
@@ -909,9 +1000,15 @@ export type UsageReport = Array<{
   color: string;
   /** The machine it was read on. */
   worker: string;
+  workers?: string[];
   windows: UsageWindow[];
   checkedAt: string | null;
 }>;
+
+export function capacityAvailable(report: UsageReport[number] | undefined, now = Date.now()) {
+  return Boolean(report?.checkedAt && now - Date.parse(report.checkedAt) <= 120_000 && Date.parse(report.checkedAt) <= now && report.windows.length &&
+    report.windows.every((w) => Number.isFinite(w.usedPercent) && w.usedPercent < 100 && (!w.resetsAt || Date.parse(w.resetsAt) > now)));
+}
 
 interface RuntimeRequest {
   id: string;

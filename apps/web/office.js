@@ -21,7 +21,7 @@ const WIDGETS = { clipboard: "📋", shield: "🛡️", magnifier: "🔍", noteb
 const BUBBLES = {
   dots: "💻",
   bars: "🧪",
-  idea: "💭",
+  idea: "💡",
   exclamation: "🙋",
   question: "❓",
   sleep: "☕",
