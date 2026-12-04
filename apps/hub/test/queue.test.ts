@@ -10,7 +10,7 @@ import type { LaunchRequest } from "../src/dispatch.ts";
 
 const ROOT = join(import.meta.dirname, "../../..");
 const report = (usedPercent: number, checkedAt = new Date().toISOString()): UsageReport => [{
-  harness: "claude", worker: "local", label: "Claude", color: "orange", checkedAt,
+  harness: "claude", worker: "local", plan: "local", label: "Claude", color: "orange", checkedAt,
   windows: [{ label: "Session", kind: "session", usedPercent, resetsAt: new Date(Date.now() + 18_000_000).toISOString() }],
 }];
 
