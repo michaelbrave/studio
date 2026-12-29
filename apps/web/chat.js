@@ -10,7 +10,6 @@ const SUGGESTIONS = [
   "What's going on in the studio?",
   "Plan out a feature with the Producer",
 ];
-const INSTANCE = { claude: "claudeAgent", codex: "codex", opencode: "opencode" };
 const BUSY = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
 let ctx = null; // { h, api, toast, getState, onChange }
@@ -64,7 +63,10 @@ async function poll() {
   clearTimeout(timer);
   if (!open || !chatId) return;
   try {
-    view = await ctx.api("GET", `/api/chats/${chatId}`);
+    const target = chatId;
+    const result = await ctx.api("GET", `/api/chats/${target}`);
+    if (chatId !== target) return;
+    view = result;
   } catch (e) {
     view = { error: e.message };
   }
@@ -89,7 +91,7 @@ function harnesses() {
   const state = ctx.getState();
   const worker = setup.where === "desk" ? state.workers.find((w) => w.local) : state.workers.find((w) => w.name === setup.where.split("/")[0]);
   return Object.entries(state.harnesses).map(([id, hz]) => {
-    const p = worker?.providers.find((x) => x.id === INSTANCE[id]);
+    const p = worker?.providers.find((x) => x.id === (hz.instanceId ?? id));
     return { id, label: hz.label, color: hz.color, ok: !!p || !worker?.providers.length, models: p?.models ?? [] };
   });
 }
@@ -312,4 +314,14 @@ export function openChatWith(text) {
   draft = text;
   toggle(true);
   root.querySelector("textarea")?.focus();
+}
+
+
+export function openExistingChat(id) {
+  if (sending) return ctx.toast("Wait for the current message to finish sending.");
+  if (draft.trim() && id !== chatId) return ctx.toast("Finish or clear the current draft before switching chats.");
+  chatId = id;
+  view = null;
+  lastSig = "";
+  toggle(true);
 }

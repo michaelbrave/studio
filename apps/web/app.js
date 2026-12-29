@@ -2,7 +2,7 @@
 
 import * as office2d from "./office.js";
 import { openHire, setupHire } from "./hire.js";
-import { openChatWith, setupChat } from "./chat.js";
+import { openChatWith, openExistingChat, setupChat } from "./chat.js";
 import { tokenSummary } from "./tokens.js";
 
 // The 3D office (office3d.js) when WebGL works; the flat 2D one otherwise, or with ?flat.
@@ -110,7 +110,7 @@ function findAttempt(id) {
   for (const j of state?.jobs ?? []) for (const a of j.attempts) if (a.id === id) return { j, a };
   return null;
 }
-const t3UrlOf = (attemptId) => findAttempt(attemptId)?.a.t3_url ?? null;
+const t3UrlOf = (attemptId) => findAttempt(attemptId)?.a.t3_url ?? state.observed?.find(s => s.id === attemptId)?.t3Url ?? null;
 
 /** Send a failed or stopped agent back to work in its own thread (e.g. after a usage limit). */
 async function restart(attemptId) {
@@ -140,7 +140,7 @@ function setOptions(select, options, keep = true) {
 
 function render() {
   const online = state.workers.filter((w) => w.online).length;
-  $("#status").textContent = `${online}/${state.workers.length} computers online · ${state.staff.length} staff`;
+  $("#status").textContent = `${online}/${state.workers.length} computers online · ${state.staff.length} staff · ${state.observed.length} observed` + (!state.feedOk ? " · External feed unavailable" : "");
 
   // The Staff list is the office's roster: each person's state as the office shows it, and the
   // one thing to do about it (review, restart). Click someone to see them in the office.
@@ -148,7 +148,7 @@ function render() {
   const actionFor = (a) =>
     !a
       ? null
-      : a.pose === "failed" && !a.attemptId.startsWith("staff:")
+      : a.canRestart
         ? h("button", { class: "mini danger", title: "Send it back to work where it stopped", onclick: (e) => (e.stopPropagation(), restart(a.attemptId)) }, "↻ Restart")
         : a.pose === "waiting" || a.pose === "done"
           ? h("button", { class: "mini", onclick: (e) => (e.stopPropagation(), openDetail(a.attemptId)) }, "Review")
@@ -156,7 +156,8 @@ function render() {
   const rosterRow = ({ name, role, color, a, selectedNow, onclick, fallback }) =>
     h(
       "li",
-      { class: `staff-item${selectedNow ? " selected" : ""}`, onclick, title: a ? `${cap(a.status)}${a.doing ? ` · ${a.doing}` : ""}` : "" },
+      { class: `staff-item${selectedNow ? " selected" : ""}`, onclick, tabindex: 0, role: "button",
+        onkeydown: e => { if (e.target === e.currentTarget && ["Enter", " "].includes(e.key)) { e.preventDefault(); onclick(); } }, title: a ? `${cap(a.status)}${a.doing ? ` · ${a.doing}` : ""}` : "" },
       h(
         "span",
         { class: "staff-line" },
@@ -180,8 +181,9 @@ function render() {
         a,
         selectedNow: selectedStaff === m.name,
         onclick: () => {
-          openStaff(m.name);
-          focusInOffice(a?.attemptId ?? `staff:${m.name}`);
+          if (a?.jobId) void openDetail(a.attemptId);
+          else openStaff(m.name);
+          if (a?.desk != null || a?.visiting) focusInOffice(a.attemptId);
         },
         fallback: job ? `${STATE_LABEL[job.a.state] ?? job.a.state}: ${job.j.title}` : `free · ${harness?.label ?? m.runtime}${m.model ? ` · ${m.model}` : ""}`,
       });
@@ -189,18 +191,18 @@ function render() {
     ...(state.staff.length ? [] : [h("li", { class: "muted" }, "No one hired yet.")]),
   );
   // Agents brought in for one job (e.g. a Code Critic for a cross-check), while they are here.
-  const guests = agents.filter((a) => !a.staff);
+  const guests = agents.filter((a) => !a.staff || agents.find(x => x.staff === a.staff) !== a);
   $("#guests").hidden = guests.length === 0;
   $("#guests").replaceChildren(
-    h("li", { class: "guests-head muted small" }, "Also in the office, for one job"),
+    h("li", { class: "guests-head muted small" }, "Other sessions"),
     ...guests.map((a) =>
       rosterRow({
-        name: a.roleTitle,
-        role: "",
+        name: a.name || a.roleTitle,
+        role: a.name ? a.roleTitle : "",
         a,
         selectedNow: selected === a.attemptId,
         onclick: () => {
-          focusInOffice(a.attemptId);
+          if (a.desk != null || a.visiting) focusInOffice(a.attemptId);
           void openDetail(a.attemptId);
         },
       }),
@@ -230,7 +232,19 @@ function render() {
   const projects = state.workers.flatMap((w) => w.projects.filter((p) => !p.desk).map((p) => ({ ...p, worker: w.name })));
   $("#projects-summary").textContent = String(projects.length);
   $("#projects").replaceChildren(
-    ...projects.map((p) => h("li", {}, h("span", {}, p.title), h("span", { class: "muted" }, `${p.worker} · ${p.workspaceRoot}`))),
+    ...projects.map(p => {
+      const watching = state.watched.some(x => x.worker === p.worker && x.project === p.id);
+      const stale = state.workers.find(w => w.name === p.worker)?.failures.includes(p.id);
+      const sessions = state.observed.filter(s => s.worker === p.worker && s.project === p.id && ["running","preparing","awaiting_input"].includes(s.state));
+      return h("li", {}, h("strong", { title: p.workspaceRoot }, p.title),
+        h("span", { class: "muted" }, p.worker, watching ? stale ? " · Sync failed" : ` · ${sessions.length} active` : ""),
+        h("button", { type: "button", class: "mini ghost", "aria-pressed": String(watching), onclick: async () => {
+          try {
+            await api("POST", "/api/watch", { worker: p.worker, project: p.id, enabled: !watching });
+            await refresh();
+          } catch (e) { toast(e.message); }
+        } }, watching ? "Stop watching" : "Watch"));
+    }),
     ...(projects.length ? [] : [h("li", { class: "muted" }, "No projects yet.")]),
   );
 
@@ -244,11 +258,13 @@ function render() {
   setOptions($("#job-form [name=role]"), state.roles.map((r) => [r.name, r.title]));
   setOptions($("#job-form [name=staff]"), [["", "Someone new, by role"], ...state.staff.map((m) => [m.name, `${m.displayName} (${roleTitle(m.role)})`])]);
   renderRoleChoice();
+  renderRouting();
   if (selectedStaff) renderStaff();
 
   // What needs you shows in the office (above Activity). On the other tabs, the Studio tab counts
   // the agents waiting for you, so a request is never missed.
   const waiting = state.jobs.flatMap((j) => j.attempts.filter((a) => a.state === "awaiting_input"));
+  waiting.push(...state.observed.filter(s => s.state === "awaiting_input"));
   const studioTab = document.querySelector('.tab[data-view="office"]');
   studioTab.replaceChildren("Studio", ...(waiting.length ? [h("span", { class: "tab-badge", title: `${waiting.length} need${waiting.length === 1 ? "s" : ""} you` }, String(waiting.length))] : []));
 
@@ -302,7 +318,15 @@ function staffJob(name) {
 }
 const chosenStaff = () => state.staff.find((m) => m.name === $("#job-form [name=staff]").value) ?? null;
 
+const instanceIdOf = (provider) => state.harnesses[provider]?.instanceId ?? provider;
+
+function modelsFor(workerName, provider) {
+  const worker = state.workers.find((w) => w.name === workerName) ?? state.workers.find((w) => w.online) ?? state.workers[0];
+  return worker?.providers.find((p) => p.id === instanceIdOf(provider))?.models ?? [];
+}
+
 let lastRole = null;
+let lastProvider = null;
 function renderRoleChoice() {
   // A hired staff member brings its own role, harness and kits.
   const member = chosenStaff();
@@ -310,12 +334,40 @@ function renderRoleChoice() {
   $("#kit-picker").hidden = !!member;
   $("#job-form [name=role]").disabled = !!member;
   $("#job-form [name=provider]").disabled = !!member;
+  $("#job-form [name=model]").disabled = !!member;
   if (member) return renderPreview();
   const role = state.roles.find((r) => r.name === $("#job-form [name=role]").value);
   if (!role) return;
-  setOptions($("#job-form [name=provider]"), role.runtimes.map((r) => [r, r === role.preferred ? `${state.harnesses[r]?.label ?? r} (preferred)` : state.harnesses[r]?.label ?? r]));
+  const route = state.roleRouting?.[role.name];
+  const providerSel = $("#job-form [name=provider]");
+  const roleChanged = lastRole !== role.name;
+  setOptions(
+    providerSel,
+    role.runtimes.map((r) => {
+      const label = state.harnesses[r]?.label ?? r;
+      const tag = route?.provider === r ? " (routed)" : r === role.preferred ? " (preferred)" : "";
+      return [r, `${label}${tag}`];
+    }),
+  );
+  if (roleChanged && route?.provider && role.runtimes.includes(route.provider)) {
+    providerSel.value = route.provider;
+  }
+  const provider = providerSel.value || route?.provider || role.preferred;
+  const workerName = $("#job-form [name=project]").value.split("/")[0];
+  const models = modelsFor(workerName, provider);
+  const modelSel = $("#job-form [name=model]");
+  const defaultModel =
+    (route && (!route.provider || route.provider === provider) && route.model) ||
+    (provider === role.preferred && role.model) ||
+    models[0] ||
+    "auto";
+  setOptions(modelSel, [["", `Default (${defaultModel})`], ...models.map((m) => [m, m])]);
+  if (roleChanged || lastProvider !== provider) {
+    modelSel.value = "";
+    lastProvider = provider;
+  }
   // Rebuild the kit checkboxes only when the role changes, so a poll does not undo your ticks.
-  if (lastRole !== role.name) {
+  if (roleChanged) {
     lastRole = role.name;
     const box = (name, checked, optional) => {
       const k = state.kits.find((x) => x.name === name);
@@ -348,12 +400,120 @@ function renderPreview() {
   }
   const role = state.roles.find((r) => r.name === $("#job-form [name=role]").value);
   if (!role) return;
-  const provider = $("#job-form [name=provider]").value || role.preferred;
-  const worker = state.workers.find((w) => w.name === $("#job-form [name=project]").value.split("/")[0]);
-  const instance = provider === "claude" ? "claudeAgent" : provider; // codex and opencode use their own names
-  const model = provider === role.preferred && role.model ? role.model : worker?.providers.find((p) => p.id === instance)?.models[0] ?? null;
+  const route = state.roleRouting?.[role.name];
+  const provider = $("#job-form [name=provider]").value || route?.provider || role.preferred;
+  const workerName = $("#job-form [name=project]").value.split("/")[0];
+  const models = modelsFor(workerName, provider);
+  const explicitModel = $("#job-form [name=model]").value || null;
+  const routeApplies = Boolean(route && (!route.provider || route.provider === provider));
+  const model =
+    explicitModel ??
+    (routeApplies && route?.model ? route.model : null) ??
+    (provider === role.preferred && role.model ? role.model : null) ??
+    models[0] ??
+    null;
   $("#agent-preview").replaceChildren(agentCard({ role: role.name, provider, model, kits: chosenKits() }));
   void renderLoadoutNotes({ role: role.name, provider, kits: chosenKits() });
+}
+
+let lastRoutingSig = "";
+function renderRouting() {
+  const box = $("#routing-box");
+  const container = $("#routing-table");
+  if (!box || !container) return;
+  const routing = state.roleRouting ?? {};
+  const count = Object.keys(routing).length;
+  $("#routing-summary").textContent = count ? `${count} role override${count === 1 ? "" : "s"}` : "using role defaults";
+  if (container.contains(document.activeElement)) return;
+  const allModels = Object.fromEntries(
+    Object.keys(state.harnesses).map((p) => [
+      p,
+      [...new Set(state.workers.flatMap((w) => w.providers.find((x) => x.id === instanceIdOf(p))?.models ?? []))],
+    ]),
+  );
+  const sig = JSON.stringify({ routing, roles: state.roles.map((r) => r.name), harnesses: Object.keys(state.harnesses), allModels });
+  if (sig === lastRoutingSig) return;
+  lastRoutingSig = sig;
+  const harnessEntries = Object.entries(state.harnesses);
+  const rows = state.roles.map((r) => {
+    const cur = routing[r.name] ?? {};
+    const provSel = h(
+      "select",
+      { "aria-label": `${r.title} runtime` },
+      h("option", { value: "", selected: !cur.provider }, `Default (${state.harnesses[r.preferred]?.label ?? r.preferred})`),
+      ...harnessEntries.map(([id, hz]) => h("option", { value: id, selected: cur.provider === id }, hz.label)),
+    );
+    const modelSel = h("select", { "aria-label": `${r.title} model` });
+    const fillModels = (prov, selectedModel) => {
+      const effectiveProv = prov || r.preferred;
+      const list = allModels[effectiveProv] ?? [];
+      const opts = [["", "Default"], ...list.map((m) => [m, m])];
+      if (selectedModel && !list.includes(selectedModel)) opts.push([selectedModel, `${selectedModel} (custom)`]);
+      modelSel.replaceChildren(...opts.map(([v, label]) => h("option", { value: v, selected: v === (selectedModel ?? "") }, label)));
+    };
+    fillModels(cur.provider ?? "", cur.model ?? "");
+    provSel.addEventListener("change", () => fillModels(provSel.value, ""));
+    const effortSel = h(
+      "select",
+      { "aria-label": `${r.title} effort` },
+      ...[["", "Default"], ["low", "low"], ["medium", "medium"], ["high", "high"]].map(([v, label]) =>
+        h("option", { value: v, selected: (cur.effort ?? "") === v }, label),
+      ),
+    );
+    const saveBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "mini",
+        onclick: async () => {
+          saveBtn.disabled = true;
+          try {
+            await api("POST", "/api/routing", {
+              role: r.name,
+              provider: provSel.value || undefined,
+              model: modelSel.value || undefined,
+              effort: effortSel.value || undefined,
+            });
+            lastRoutingSig = "";
+            toast(`Saved routing for ${r.title}`, true);
+            await refresh();
+          } catch (e) {
+            toast(e.message);
+          } finally {
+            saveBtn.disabled = false;
+          }
+        },
+      },
+      "Save",
+    );
+    const resetBtn =
+      cur.provider || cur.model || cur.effort
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "mini ghost",
+              onclick: async () => {
+                await api("POST", "/api/routing", { role: r.name, clear: true });
+                lastRoutingSig = "";
+                toast(`Cleared routing for ${r.title}`, true);
+                await refresh();
+              },
+            },
+            "Reset",
+          )
+        : null;
+    return h(
+      "div",
+      { class: "routing-row" },
+      h("span", { class: "routing-role" }, h("strong", {}, r.title), h("span", { class: "muted small" }, ` ${r.name}`)),
+      provSel,
+      modelSel,
+      effortSel,
+      h("span", { class: "routing-actions" }, saveBtn, resetBtn),
+    );
+  });
+  container.replaceChildren(...rows);
 }
 
 /** The compiler's caveats for this role, kits and runtime, e.g. what Codex's sandbox does not cover. */
@@ -374,6 +534,8 @@ async function renderLoadoutNotes(body) {
   if (mine !== notesRequest) return; // a newer choice has been made meanwhile
   const items = preview.report.filter((r) => r.status !== "supported");
   $("#loadout-notes").replaceChildren(
+    preview.skills?.length ? h("li", {}, "Skills · " + preview.skills.join(", ")) : "",
+    preview.mcps?.length ? h("li", {}, "MCP · " + preview.mcps.join(", ")) : "",
     ...items.map((r) => h("li", { class: r.status === "unsupported" ? "blocked" : "" }, `${r.status === "unsupported" ? "Blocked" : "Note"} (${r.feature}): ${r.reason}`)),
   );
   $("#job-form button").disabled = !preview.launchable;
@@ -523,30 +685,127 @@ function renderRating(a, job) {
   el.replaceChildren(h("h3", {}, "Rate this work"), ...rows, h("p", { class: "muted" }, "Notes go into the role's feedback, which future agents in this role read."));
 }
 
+let generation = 0;
+let polling = false;
+let syncedAt = 0;
+function showStale() {
+  document.body.classList.add("stale");
+  const live = $(".o3-live");
+  if (live) live.textContent = syncedAt ? "Last sync " + new Date(syncedAt).toLocaleTimeString() : "Connecting";
+  $("#follow-up").hidden = true;
+}
 async function refresh() {
+  const mine = ++generation;
   try {
-    state = await api("GET", "/api/state");
+    const next = await api("GET", "/api/state");
+    if (mine !== generation) return;
+    state = next;
+    syncedAt = Date.now();
+    document.body.classList.remove("stale");
     render();
     updateOffice(state.scene);
-    if (selected) await renderDetail();
+    if (selected) await renderDetail().catch(e => toast(e.message));
   } catch (e) {
-    $("#status").textContent = `hub unreachable: ${e.message}`;
+    if (mine !== generation) return;
+    showStale();
+    $("#status").textContent = `Sync failed · ${e.message}`;
   }
 }
 
+const drafts = new Map();
+const follow = $("#follow-up");
+const editor = follow.querySelector("textarea");
+editor.oninput = () => drafts.set(follow.dataset.target, editor.value);
+function compose(id, allowed, steering = false) {
+  follow.dataset.mode = steering ? "steer" : "reply";
+  follow.querySelector("button").textContent = steering ? "Steer current turn" : "Send follow-up";
+  follow.hidden = !allowed || document.body.classList.contains("stale");
+  if (follow.dataset.target !== id) {
+    follow.dataset.target = id;
+    editor.value = drafts.get(id) ?? "";
+  }
+}
+follow.onsubmit = async e => {
+  e.preventDefault();
+  const id = follow.dataset.target;
+  if (id !== selected || follow.hidden || !editor.value.trim()) return;
+  const button = follow.querySelector("button");
+  if (button.disabled) return;
+  button.disabled = true;
+  const message = editor.value;
+  try {
+    const watched = id.startsWith("watch-");
+    const action = follow.dataset.mode === "steer" ? "steer" : watched ? "send" : "continue";
+    await api("POST", `/api/${watched ? "sessions" : "attempts"}/${id}/${action}`, { message });
+    if (drafts.get(id) === message) {
+      drafts.delete(id);
+      if (follow.dataset.target === id) editor.value = "";
+    }
+    toast("Submitted to the same thread", true);
+    await refresh();
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+};
+
 async function openDetail(id) {
+  const chat = state.observed.find(s => s.id === id)?.chatId;
+  if (chat) return openExistingChat(chat);
   if (id.startsWith("staff:")) return openStaff(id.slice(6));
   selected = id;
+  compose(id, false);
+  $("#cancel").hidden = true;
+  for (const el of ["detail-actions","requests","rating","milestone","detail-agent","activity","history","delivery","detail-meta"]) $("#" + el).replaceChildren();
+  $("#detail-title").textContent = "Opening…";
   selectedStaff = null;
   $("#staff-panel").hidden = true;
   $("#detail").hidden = false;
-  await renderDetail();
+  await renderDetail().catch(e => toast(e.message));
   render();
 }
 
 let detailT3Url = null;
 async function renderDetail() {
-  const { attempt: a, history, messages, requests, tokens, queueReason, t3Url } = await api("GET", `/api/attempts/${selected}`);
+  const id = selected;
+  const observed = id.startsWith("watch-");
+  $("#history-heading").hidden = observed;
+  if (observed) {
+    const s = state.observed.find(x => x.id === id);
+    if (!s || s.stale || s.readOnly) compose(id, false);
+    if (!s) {
+      $("#detail-title").textContent = "Session no longer observed";
+      $("#detail-actions").replaceChildren();
+      return;
+    }
+    $("#detail-title").textContent = s.title;
+    $("#detail-agent").textContent = [s.source, s.projectName, s.worker, s.model].filter(Boolean).join(" · ");
+    $("#detail-actions").replaceChildren(...(s.t3Url ? [t3Link(s.t3Url)] : []));
+    $("#delivery").textContent = s.readOnly ? "Read-only feed" : "Observed · no Studio tools or scheduling";
+    const stamp = " · Last seen " + new Date(s.observedAt).toLocaleTimeString();
+    $("#detail-meta").textContent = (s.stale ? "Stale" : s.status) + stamp;
+    if (s.stale || s.readOnly) {
+      $("#requests").replaceChildren();
+      $("#activity").textContent = s.stale ? "Waiting for a fresh observation." : "This source shares status only.";
+      return;
+    }
+    const detail = await api("GET", "/api/sessions/" + id);
+    if (id !== selected || s !== state.observed.find(x => x.id === id)) return;
+    $("#detail-meta").textContent = detail.status + stamp;
+    compose(id, detail.canReply || detail.canSteer, detail.canSteer);
+    showRequests(detail.requests, id);
+    showMessages(detail.messages);
+    return;
+  }
+  const { attempt: a, history, messages, requests, tokens, queueReason, t3Url, grantedMcps, canSteer } = await api("GET", `/api/attempts/${id}`);
+  if (id !== selected) return;
+  compose(id, canSteer || (a.kit_delivery !== "Setup failed" && a.thread_id && ["result_available","failed","stopped","capacity_paused"].includes(a.state)), canSteer);
+  const delivery = a.kit_delivery?.startsWith("{") ? JSON.parse(a.kit_delivery) : null;
+  $("#delivery").textContent = [
+    delivery ? "Kit files delivered" : a.kit_delivery || "Kit delivery unconfirmed",
+    delivery?.skills.length && "Skills · " + delivery.skills.join(", "),
+    delivery?.direct.length && "Direct MCP · " + delivery.direct.join(", "),
+    grantedMcps.length && "Gateway · " + grantedMcps.join(", "),
+    grantedMcps.length && (a.gateway_seen_at ? "Last tool request " + new Date(a.gateway_seen_at).toLocaleString() : "No gateway request yet"),
+  ].filter(Boolean).join("  /  ");
   detailT3Url = t3Url;
   const job = state.jobs.find((j) => j.id === a.job_id);
   $("#detail-title").replaceChildren(job?.title ?? a.id, " ", badge(a.state));
@@ -554,7 +813,7 @@ async function renderDetail() {
   $("#detail-meta").textContent =
     `${state.harnesses[a.provider]?.label ?? a.provider} @ ${a.worker}` + (a.thread_id ? ` · thread ${a.thread_id}` : "") + (a.cancel_requested ? " · cancel pending" : "") + (queueReason ? ` · ${queueReason}` : ` · ${tokenSummary(tokens)}`);
   $("#cancel").hidden = ["stopped", "failed", "result_available"].includes(a.state) || a.cancel_requested === 1;
-  const restartable = ["failed", "stopped"].includes(a.state) && a.thread_id;
+  const restartable = ["failed", "stopped"].includes(a.state) && a.thread_id && a.kit_delivery !== "Setup failed";
   $("#detail-actions").replaceChildren(
     ...[
       restartable
@@ -565,6 +824,12 @@ async function renderDetail() {
   );
   renderMilestone(a, job);
   renderRating(a, job);
+  showRequests(requests, id);
+  $("#history").replaceChildren(...history.map((e) => h("li", {}, h("strong", {}, STATE_LABEL[e.to_state] ?? e.to_state), " — ", e.reason)));
+  showMessages(messages);
+}
+
+function showRequests(requests, id) {
   $("#requests").replaceChildren(
     ...requests.map((r) =>
       h(
@@ -575,14 +840,16 @@ async function renderDetail() {
         h(
           "div",
           { class: "row" },
-          h("button", { class: "ok", onclick: () => respond(r.id, "accept") }, "Approve"),
-          h("button", { class: "secondary", onclick: () => respond(r.id, "acceptForSession"), title: "Approve this kind of action for the rest of the run" }, "Approve for session"),
-          h("button", { class: "danger", onclick: () => respond(r.id, "decline") }, "Deny"),
+          h("button", { class: "ok", onclick: () => respond(id, r.id, "accept") }, "Approve"),
+          id.startsWith("watch-") ? null : h("button", { class: "secondary", onclick: () => respond(id, r.id, "acceptForSession"), title: "Approve this kind of action for the rest of the run" }, "Approve for session"),
+          h("button", { class: "danger", onclick: () => respond(id, r.id, "decline") }, "Deny"),
         ),
       ),
     ),
   );
-  $("#history").replaceChildren(...history.map((e) => h("li", {}, h("strong", {}, STATE_LABEL[e.to_state] ?? e.to_state), " — ", e.reason)));
+}
+
+function showMessages(messages) {
   const items = messages.filter((m) => m.text);
   $("#activity").replaceChildren(
     ...items.map((m) => {
@@ -674,9 +941,9 @@ function giveJob(name) {
   $("#job-form [name=title]").focus();
 }
 
-async function respond(requestId, decision) {
+async function respond(id, requestId, decision) {
   try {
-    await api("POST", `/api/attempts/${selected}/respond`, { requestId, decision });
+    await api("POST", id.startsWith("watch-") ? `/api/sessions/${id}/respond` : `/api/attempts/${id}/respond`, { requestId, decision });
     await refresh();
   } catch (e) {
     toast(e.message);
@@ -716,7 +983,9 @@ onSubmit($("#job-form"), async (d) => {
     ...d,
     worker,
     project,
-    ...(member ? { staff: member.name, role: undefined, provider: undefined } : { kits: chosenKits(), staff: undefined }),
+    ...(member
+      ? { staff: member.name, role: undefined, provider: undefined, model: undefined }
+      : { kits: chosenKits(), staff: undefined, model: d.model || undefined }),
     autoReview: $("#job-form [name=autoReview]").checked,
   });
   await refresh();
@@ -759,8 +1028,9 @@ onSubmit($("#plan-form"), async (d) => {
   await openDetail(attemptId);
 });
 onSubmit($("#card-form"), (d) => api("POST", "/api/cards", d));
-$("#job-form [name=provider]").addEventListener("change", renderPreview);
-$("#job-form [name=project]").addEventListener("change", renderPreview);
+$("#job-form [name=provider]").addEventListener("change", renderRoleChoice);
+$("#job-form [name=model]").addEventListener("change", renderPreview);
+$("#job-form [name=project]").addEventListener("change", renderRoleChoice);
 $("#close-detail").addEventListener("click", () => {
   selected = null;
   $("#detail").hidden = true;
@@ -958,7 +1228,12 @@ setInterval(async () => {
 }, 5000);
 
 await refresh();
-setInterval(refresh, 2000);
+setInterval(async () => {
+  if (Date.now() - syncedAt > 10000) showStale();
+  if (polling) return;
+  polling = true;
+  try { await refresh(); } finally { polling = false; }
+}, 2000);
 void loadUsage();
 // The hub answers from its last reading, so this is cheap; it also moves the countdowns along.
 setInterval(loadUsage, 30_000);

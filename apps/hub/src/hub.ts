@@ -1,10 +1,12 @@
 // The hub: owns Jobs/Attempts, talks to each worker's T3, and keeps Attempts reconciled.
 // Studio clients use this, never T3 directly (PLAN.md §8).
 
+import { readFileSync, readdirSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  PROVIDERS,
   applyOverlay,
   compileLoadout,
   loadKit,
@@ -16,33 +18,60 @@ import {
 } from "@studio/kits";
 import { buildScene } from "@studio/sim";
 import { STUDIO_HOME, T3Worker, readWorker } from "@studio/t3-bridge";
+import { writeSettings, type RoleRoute } from "./access.ts";
 import { TERMINAL_STATES, type Attempt, type Job, type JobKind } from "./db.ts";
 import { Dispatcher, type LaunchSetup, type WorkerPort } from "./dispatch.ts";
 import { BriefLog, briefDue, composeBrief, dayKey, type LogRow } from "./brief.ts";
 import { parseHandoff, sameCommit } from "./handoff.ts";
 import { Notifier, type AttemptView, type NotifyConfig } from "./notify.ts";
 import { deliverKitRemote } from "./remoteKit.ts";
-import { Staff, discoverAgents, discoverTools, type HireInput } from "./staff.ts";
+import { Staff, discoverAgents, discoverTools, userTools, type HireInput } from "./staff.ts";
 import { sameFolder } from "./desk.ts";
-import { listProjects, readTail, t3WorkerPort } from "./t3Worker.ts";
+import { Watch } from "./watch.ts";
+import { listProjects, readTail, t3WorkerPort, toExecutionState, steer, supportsSteering } from "./t3Worker.ts";
 import type { Vault } from "./vault.ts";
 import { Workflow } from "./workflow.ts";
 import { connectionIssue } from "./connections.ts";
-import { readTokens } from "./tokens.ts";
+import { loadAttemptTokens, readFullTokens, saveAttemptTokens, tokenBreakdown } from "./tokens.ts";
+import { resolveModelForTier } from "./tiers.ts";
+import { loadMcpRegistry, upsertMcpServer, type McpRegistry, type RegistryMcpEntry } from "./mcpRegistry.ts";
+import { McpPool, createSessionGrant, getSessionGrantByAttempt, updateSessionGrant } from "./mcpGateway.ts";
+import { TaskStore, type DeliverableType } from "./tasks.ts";
+import { DepartmentStore } from "./departments.ts";
 
 /** Studio runtime name → T3 provider instance id. */
-export const INSTANCE: Record<Provider, string> = { claude: "claudeAgent", codex: "codex", opencode: "opencode" };
+export const INSTANCE: Record<Provider, string> = {
+  claude: "claudeAgent",
+  codex: "codex",
+  opencode: "opencode",
+  "commandcode-api": "commandcode-api",
+  commandcode: "commandcode",
+};
 
 /**
  * How each harness appears in the studio: the shirt colour, and the vendor whose logo and model
  * name are printed on it (PLAN.md §10).
  */
-export const HARNESSES: Record<Provider, { label: string; vendor: string; color: string }> = {
-  claude: { label: "Claude Code", vendor: "Anthropic", color: "#D97757" },
-  codex: { label: "Codex", vendor: "OpenAI", color: "#10A37F" },
+export const HARNESSES: Record<Provider, { label: string; vendor: string; color: string; instanceId: string }> = {
+  claude: { label: "Claude Code", vendor: "Anthropic", color: "#D97757", instanceId: "claudeAgent" },
+  codex: { label: "Codex", vendor: "OpenAI", color: "#10A37F", instanceId: "codex" },
   // OpenCode's own brand is black and white; violet keeps its shirts apart from the other two.
-  opencode: { label: "OpenCode", vendor: "OpenCode", color: "#6E56CF" },
+  opencode: { label: "OpenCode", vendor: "OpenCode", color: "#6E56CF", instanceId: "opencode" },
+  "commandcode-api": { label: "Command Code API", vendor: "Command Code", color: "#F59E0B", instanceId: "commandcode-api" },
+  commandcode: { label: "Command Code", vendor: "Command Code", color: "#0EA5E9", instanceId: "commandcode" },
 };
+
+const COMMANDCODE_INSTANCES = new Set(["commandcode", "commandcode-api"]);
+
+/** Order Command Code models with DeepSeek V4.1 Flash first and high-burn Kimi models last. */
+function orderModels(instanceId: string, models: string[]): string[] {
+  const unique = [...new Set(models.filter(Boolean))];
+  if (!COMMANDCODE_INSTANCES.has(instanceId)) return unique;
+  const preferred = unique.filter((m) => /^deepseek\/deepseek-v4\.1-flash$/i.test(m));
+  const normal = unique.filter((m) => !/^deepseek\/deepseek-v4\.1-flash$/i.test(m) && !/kimi/i.test(m));
+  const avoided = unique.filter((m) => /kimi/i.test(m));
+  return [...preferred, ...normal, ...avoided];
+}
 
 export interface WorkerConn {
   name: string;
@@ -68,17 +97,78 @@ export interface UsageWindow {
 /** Attempt states in which the agent is still on the job. */
 export const ACTIVE_STATES = ["queued", "preparing", "running", "awaiting_input", "capacity_paused", "status_unknown"] as const;
 
+/** Prompt-cache warmth classification from idle duration since last turn. */
+export function cacheStatus(lastTurnAt: number | null | undefined, now = Date.now()): "warm" | "extended" | "cold" {
+  if (!lastTurnAt) return "cold";
+  const idle = Math.max(0, now - lastTurnAt);
+  if (idle < 4.5 * 60_000) return "warm";
+  if (idle < 55 * 60_000) return "extended";
+  return "cold";
+}
+
+export interface SchedulerPolicy {
+  maxGlobalConcurrent: number;
+  maxPerWorker: number;
+  maxPerProject: number;
+  /** Soft usage % where new background/autonomous tasks pause and running ones wrap up cleanly. */
+  backgroundReservePercent: number;
+  /** Hard usage % where all launches pause (including interactive work). */
+  hardLimitPercent: number;
+  /** Default token cap per autonomous attempt (0 = disabled). */
+  maxTaskTokens: number;
+  /** Default wall-clock cap per autonomous attempt in ms (0 = disabled). */
+  maxTaskWallClockMs: number;
+}
+
+export const DEFAULT_POLICY: SchedulerPolicy = {
+  maxGlobalConcurrent: 4,
+  maxPerWorker: 3,
+  maxPerProject: 2,
+  backgroundReservePercent: 75,
+  hardLimitPercent: 100,
+  maxTaskTokens: 250_000,
+  maxTaskWallClockMs: 45 * 60_000,
+};
+
+function publicAttempt(a: Attempt) {
+  const { id, job_id, worker, state, thread_id, last_observed_at, cancel_requested, error,
+    role, kits, provider, model, result_commit, verdict, review_note, staff, seen_at,
+    created_at, gateway_seen_at, kit_delivery } = a;
+  return { id, job_id, worker, state, thread_id, last_observed_at, cancel_requested, error,
+    role, kits, provider, model, result_commit, verdict, review_note, staff, seen_at,
+    created_at, gateway_seen_at, kit_delivery };
+}
+
+type Equipped = Awaited<ReturnType<typeof loadLoadout>>;
+
+function kitServers(loadout: Equipped) {
+  return loadout.kits.flatMap(k => k.manifest.gateway ?? []);
+}
+
 export class Hub {
   launchesPaused = false;
+  /** Concurrency, soft 75% background reserve, and circuit-breaker limits. */
+  policy: SchedulerPolicy = { ...DEFAULT_POLICY };
+  /** Role → provider instance / model / effort overrides (persisted in STUDIO_HOME/settings.json). */
+  roleRouting: Record<string, RoleRoute> = {};
   private draining = false;
+  readonly watch: Watch;
   readonly db: DatabaseSync;
   readonly dispatcher: Dispatcher;
   readonly workflow: Workflow;
+  readonly tasks: TaskStore;
+  readonly departments: DepartmentStore;
   /** Built-in Roles and Kits first, then the ones made in Studio (STUDIO_HOME). */
   readonly rolesDirs: string[];
   readonly kitsDirs: string[];
   /** The Studio chat's folder (desk.ts); its T3 project is hidden from project lists. */
   deskDir: string | null = null;
+  /** Base URL for the Hub MCP Gateway (e.g. http://127.0.0.1:4600); set by server.ts. */
+  gatewayBaseUrl: string | null = null;
+  /** Home directory for Studio config files (mcps.yaml, staff, etc.). */
+  readonly homeDir: string | null;
+  /** Shared lazy pool for downstream MCP servers behind /mcp/gw/:token. */
+  readonly mcpPool = new McpPool();
   /** Hired agents; null when the hub has no home folder to keep them in (tests). */
   readonly staff: Staff | null;
   readonly workers = new Map<string, WorkerConn>();
@@ -99,15 +189,55 @@ export class Hub {
   /** Finished Attempts already seen, so each newly finished one triggers one usage check. */
   private finishedSeen: Set<string> | null = null;
 
-  constructor(db: DatabaseSync, dirs: { roles: string; kits: string; home?: string }, vault: Vault, notify: NotifyConfig | null = null) {
+  constructor(db: DatabaseSync, dirs: { roles: string; kits: string; packs?: string; home?: string }, vault: Vault, notify: NotifyConfig | null = null) {
     this.db = db;
+    this.watch = new Watch(db);
+    this.homeDir = dirs.home ?? null;
     this.staff = dirs.home ? new Staff(dirs.home, { roles: dirs.roles, kits: dirs.kits }) : null;
-    this.rolesDirs = this.staff ? [dirs.roles, this.staff.rolesDir] : [dirs.roles];
-    this.kitsDirs = this.staff ? [dirs.kits, this.staff.kitsDir] : [dirs.kits];
+    const packRoles: string[] = [];
+    const packKits: string[] = [];
+    if (dirs.packs) {
+      try {
+        for (const entry of readdirSync(dirs.packs, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          packRoles.push(join(dirs.packs, entry.name, "roles"));
+          packKits.push(join(dirs.packs, entry.name, "kits"));
+        }
+      } catch {}
+    }
+    this.rolesDirs = [dirs.roles, ...packRoles, ...(this.staff ? [this.staff.rolesDir] : [])];
+    this.kitsDirs = [dirs.kits, ...packKits, ...(this.staff ? [this.staff.kitsDir] : [])];
     this.dispatcher = new Dispatcher(db, { workers: this.ports });
     this.workflow = new Workflow(this, vault);
+    this.tasks = new TaskStore(db);
+    this.departments = new DepartmentStore(db);
     this.notifier = new Notifier(db, notify);
     this.briefs = new BriefLog(db);
+    if (this.homeDir) {
+      try {
+        const raw = JSON.parse(readFileSync(join(this.homeDir, "settings.json"), "utf8")) as { roleRouting?: Record<string, RoleRoute> };
+        if (raw.roleRouting && typeof raw.roleRouting === "object") this.roleRouting = sanitizeRoleRouting(raw.roleRouting);
+      } catch {}
+    }
+  }
+
+  /** Save per-role provider/model/effort routing overrides (merges patch; empty route clears role). */
+  async setRoleRouting(patch: Record<string, RoleRoute | null>): Promise<Record<string, RoleRoute>> {
+    const next: Record<string, RoleRoute> = { ...this.roleRouting };
+    for (const [role, route] of Object.entries(patch)) {
+      const name = role.trim();
+      if (!name) continue;
+      if (!route) {
+        delete next[name];
+        continue;
+      }
+      const clean = sanitizeRoute(route);
+      if (clean) next[name] = clean;
+      else delete next[name];
+    }
+    this.roleRouting = next;
+    if (this.homeDir) await writeSettings(this.homeDir, { roleRouting: next });
+    return this.roleRouting;
   }
 
   /** Connect every worker the hub has credentials for. A worker that fails stays listed as offline. */
@@ -135,8 +265,35 @@ export class Hub {
       const caps = await conn.t3.call<{ providers: Array<{ providerInstanceId: string; models: Array<{ id: string } | string> }> }>(
         "orchestrator_capabilities",
       );
-      for (const p of caps.providers) conn.models[p.providerInstanceId] = p.models.map((m) => (typeof m === "string" ? m : m.id));
-      if (conn.t3.rpc) await conn.t3.rpc.call("server.getConfig", {});
+      for (const p of caps.providers) {
+        conn.models[p.providerInstanceId] = orderModels(
+          p.providerInstanceId,
+          p.models.map((m) => (typeof m === "string" ? m : m.id)),
+        );
+      }
+      if (conn.t3.rpc) {
+        type RpcProvider = {
+          instanceId?: string;
+          providerInstanceId?: string;
+          status?: string;
+          models?: Array<{ slug?: string; id?: string } | string>;
+        };
+        const cfg = (await conn.t3.rpc.call<{ providers?: RpcProvider[] }>("server.getConfig", {})) ?? {};
+        for (const p of cfg.providers ?? []) {
+          const id = p.instanceId ?? p.providerInstanceId;
+          if (!id) continue;
+          if (p.status === "disabled") {
+            delete conn.models[id];
+            continue;
+          }
+          if (Array.isArray(p.models) && p.models.length > 0) {
+            const ids = p.models
+              .map((m) => (typeof m === "string" ? m : (m.slug ?? m.id ?? "")))
+              .filter(Boolean);
+            if (ids.length > 0) conn.models[id] = orderModels(id, ids);
+          }
+        }
+      }
       this.ports[name] = t3WorkerPort(conn.t3);
       conn.environmentId = await conn.t3
         .call<{ environmentId?: string }>("t3_environment_read")
@@ -237,6 +394,7 @@ export class Hub {
         )
       ).filter((x) => x !== null);
     const roles = await load(this.rolesDirs, loadRole);
+    roles.sort((a, b) => Number(b.manifest.name === "engineer") - Number(a.manifest.name === "engineer"));
     const kits = await load(this.kitsDirs, loadKit);
     return {
       roles: roles.map(({ manifest: r, custom }) => ({
@@ -247,13 +405,13 @@ export class Hub {
         categories: r.game.categories,
         description: r.description,
         preferred: r.runtime.preferred,
-        runtimes: [r.runtime.preferred, ...r.runtime.fallback],
+        runtimes: [...new Set([r.runtime.preferred, ...r.runtime.fallback, ...PROVIDERS])],
         model: r.model.default ?? null,
         kits: r.kits,
       })),
       kits: kits.map(({ manifest: k, mcpServers, custom }) => ({
         custom,
-        mcp: Object.keys(mcpServers),
+        mcp: [...Object.keys(mcpServers), ...(k.gateway ?? [])],
         name: k.name,
         title: k.title,
         description: k.description,
@@ -264,7 +422,8 @@ export class Hub {
     };
   }
 
-  async state() {
+  private async scanWorkers() {
+    const watched = this.watch.projects();
     const workers = await Promise.all(
       [...this.workers.values()].map(async (w) => {
         if (!w.t3) await this.connect(w.name); // retry workers that were down
@@ -285,7 +444,12 @@ export class Hub {
             issue = connectionIssue(e, conn.local);
           }
         }
+        const failures: string[] = [];
+        await Promise.all(watched.filter(p => p.worker === w.name).map(async ({ project }) => {
+          if (!await this.watch.scan(w.name, project, error ? undefined : conn.t3)) failures.push(project);
+        }));
         return {
+          failures,
           name: conn.name,
           url: conn.url,
           local: conn.local,
@@ -299,19 +463,54 @@ export class Hub {
         };
       }),
     );
+    const feedOk = !this.homeDir || await this.watch.readFeed(this.homeDir);
+    return { workers, feedOk };
+  }
+
+  private snapshot?: { at: number; result: ReturnType<Hub["scanWorkers"]> };
+
+  watchProject(worker: string, project: string, enabled: boolean) {
+    if (!this.workers.has(worker)) throw new Error("Unknown worker");
+    this.watch.set(worker, project, enabled);
+    this.snapshot = undefined;
+  }
+
+  private catalogCache?: { at: number; data: ReturnType<Hub["catalog"]> };
+
+  async state() {
+    if (!this.snapshot || Date.now() - this.snapshot.at > 1500) {
+      const result = this.scanWorkers();
+      this.snapshot = { at: Infinity, result };
+      const expire = () => { if (this.snapshot?.result === result) this.snapshot.at = Date.now(); };
+      result.then(expire, expire);
+    }
+    const { workers, feedOk } = await this.snapshot.result;
+    const observed = this.watch.list().map(s => ({ ...s,
+      projectName: workers.find(w => w.name === s.worker)?.projects.find(p => p.id === s.project)?.title ?? s.project,
+      t3Url: s.readOnly ? null : this.threadUrl(s.worker, s.threadId),
+      state: s.stale ? "status_unknown" : toExecutionState(s.status),
+    }));
     const jobs = this.db.prepare("SELECT * FROM jobs ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
     const attempts = this.db.prepare("SELECT * FROM attempts ORDER BY created_at").all() as unknown as Attempt[];
-    const catalog = await this.catalog();
+    if (!this.catalogCache || Date.now() - this.catalogCache.at > 30_000)
+      this.catalogCache = { at: Date.now(), data: this.catalog() };
+    const catalog = await this.catalogCache.data;
     const staff = (await this.staff?.list()) ?? [];
+    const grouped = new Map<string, Attempt[]>();
+    for (const a of attempts) {
+      if (!grouped.has(a.job_id)) grouped.set(a.job_id, []);
+      grouped.get(a.job_id)!.push(a);
+    }
     const jobsWithAttempts = jobs.map((j) => ({
       ...j,
-      attempts: attempts.filter((a) => a.job_id === j.id).map((a) => ({ ...a, t3_url: this.threadUrl(a.worker, a.thread_id) })),
+      attempts: (grouped.get(String(j.id)) ?? []).map((a) => ({ ...publicAttempt(a), t3_url: this.threadUrl(a.worker, a.thread_id) })),
     }));
     const cards = await this.workflow.board.list();
     const scene = buildScene(
       {
         now: Date.now(),
-        workers,
+        workers: [...workers, ...(observed.some(s => s.readOnly) ? [{ name: "External sessions", local: false, online: feedOk, error: feedOk ? null : "Feed unavailable" }] : [])],
+        observed,
         roles: catalog.roles,
         kits: catalog.kits,
         harnesses: catalog.harnesses,
@@ -325,13 +524,43 @@ export class Hub {
     this.seats = scene.seats;
     return {
       workers,
+      observed,
+      watched: this.watch.projects(),
+      feedOk,
       ...catalog,
+      roleRouting: this.roleRouting,
+      departments: this.departments.list(),
       staff,
       jobs: jobsWithAttempts,
       cards,
       ratings: this.workflow.ratedAttempts(),
       scene,
     };
+  }
+
+  async steerAttempt(id: string, message: string) {
+    const a = this.dispatcher.get(id);
+    if (!a.thread_id || a.state !== "running" || a.cancel_requested) throw new Error("Attempt is not running");
+    await steer(this.t3(a.worker), a.thread_id, message);
+  }
+
+  async observedDetail(id: string) {
+    const detail = await this.watch.detail(id, worker => this.t3(worker));
+    const session = this.watch.list().find(s => s.id === id);
+    const requests = session && detail.status === "waiting"
+      ? await this.openRequests(session.worker, session.threadId, detail.messages) : [];
+    return { ...detail, requests };
+  }
+
+  async answerObserved(id: string, requestId: string, decision: string) {
+    const { requests } = await this.observedDetail(id);
+    const session = this.watch.list().find(s => s.id === id);
+    if (!session || session.stale || session.readOnly || session.chatId || !requests.some(r => r.id === requestId))
+      throw new Error("This request is no longer available");
+    if (!["accept", "decline"].includes(decision)) throw new Error("Choose a one-time decision");
+    const rpc = this.t3(session.worker).rpc;
+    if (!rpc) throw new Error("Open in T3 to respond");
+    await rpc.dispatch({ type: "runtime-request.respond", threadId: session.threadId, requestId, decision }, "respond:" + requestId);
   }
 
   async createProject(worker: string, title: string, workspaceRoot?: string) {
@@ -341,17 +570,38 @@ export class Hub {
     });
   }
 
-  /** What a loadout would do on a runtime: the compiler's capability report, before any job exists. */
+  private async equipGateway(loadout: Equipped, names: string[], token: string) {
+    if (!this.gatewayBaseUrl) throw new Error("Studio gateway is not configured");
+    await this.checkServers(names);
+    for (const name of names) {
+      if (Object.hasOwn(loadout.mcpServers, name)) throw new Error("Duplicate direct and gateway MCP: " + name);
+    }
+    if (loadout.mcpServers["studio-gw"]) throw new Error("studio-gw is reserved for Studio");
+    loadout.mcpServers["studio-gw"] = {
+      type: "http", url: this.gatewayBaseUrl.replace(/\/$/, "") + "/mcp/gw/" + token,
+      headers: { Authorization: "Bearer " + token },
+    };
+    loadout.permissions.allow.push("mcp__studio-gw");
+  }
+
+  private async checkServers(names: string[]) {
+    const registry = await this.mcpRegistry();
+    for (const name of names) if (!Object.hasOwn(registry, name)) throw new Error("Missing MCP in Studio mcps.yaml: " + name);
+  }
+
   async preview(input: { role?: string; kits?: string[]; provider?: Provider; staff?: string }) {
     const member = input.staff ? await this.getStaff(input.staff) : null;
+    const kits = member ? [...new Set([...member.kits, ...(input.kits ?? [])])] : input.kits;
     const loadout = await loadLoadout({
       rolesDir: this.rolesDirs,
       kitsDir: this.kitsDirs,
       role: member?.role ?? input.role ?? "",
-      ...(member ? { kits: member.kits, anyKits: true } : input.kits ? { kits: input.kits } : {}),
+      ...(kits ? { kits, ...(member ? { anyKits: true } : {}) } : {}),
     });
+    if (kitServers(loadout).length) await this.equipGateway(loadout, kitServers(loadout), "preview");
     const result = compileLoadout({ loadout, provider: input.provider ?? member?.runtime ?? "claude", existing: () => undefined });
-    return { launchable: result.launchable, runtimeMode: result.runtimeMode, report: result.report };
+    return { launchable: result.launchable, runtimeMode: result.runtimeMode, report: result.report,
+      skills: [...loadout.skills.keys()], mcps: [...Object.keys(loadout.mcpServers).filter(n => n !== "studio-gw"), ...kitServers(loadout)] };
   }
 
   /** Create a Job and its first Attempt, and launch it in the background. */
@@ -363,14 +613,20 @@ export class Hub {
     role?: string;
     /** Kits to equip; omitted means the role's defaults. */
     kits?: string[];
+    /** Task-scoped MCP server names from the Hub MCP Registry (mounted via /mcp/gw/:token). */
+    mcps?: string[];
     provider?: Provider;
+    /** Optional per-job model override; takes precedence over role routing and defaults. */
+    model?: string | null;
+    /** Optional per-job effort override (low | medium | high). */
+    effort?: string | null;
     /** A hired staff member to do the job: its Role, Kits, harness, model and soul. */
     staff?: string;
     /** Branch or commit the Attempt's worktree starts from; the project's HEAD when omitted. */
     baseRef?: string;
     /** Makes this Job a cross-check of that Attempt. */
     reviewsAttempt?: string;
-    /** Whether to cross-check this Job's result automatically (default true). */
+    /** Whether to cross-check this Job's result automatically (default false — opt-in). */
     autoReview?: boolean;
     kind?: JobKind;
     /** Integration jobs: the work Job being integrated. */
@@ -381,16 +637,27 @@ export class Hub {
     card?: string;
     /** Who asked for it, for the card ("you", "the Studio Manager"). */
     by?: string;
+    /** Autonomous/background job subject to the soft 75% reserve & graceful wrap-up. */
+    background?: boolean;
+    /** Optional per-attempt circuit breaker caps. */
+    maxTokens?: number | null;
+    maxWallClockMs?: number | null;
+    /** Deliverable type ("git_branch", "vault_doc", "external_artifact"). */
+    deliverableType?: DeliverableType;
+    /** Department id (e.g. "game-studio", "marketing") for memory/budget isolation. */
+    department?: string;
   }) {
     const member = input.staff ? await this.getStaff(input.staff) : null;
     const role = member?.role ?? input.role;
     if (!role) throw new Error("pick an agent or a role for the job");
-    const provider: Provider = input.provider ?? member?.runtime ?? "claude";
+    const route = this.roleRouting[role];
+    const provider: Provider = input.provider ?? member?.runtime ?? route?.provider ?? "claude";
+    const kits = member ? [...new Set([...member.kits, ...(input.kits ?? [])])] : input.kits;
     const loadout = await loadLoadout({
       rolesDir: this.rolesDirs,
       kitsDir: this.kitsDirs,
       role,
-      ...(member ? { kits: member.kits, anyKits: true } : input.kits ? { kits: input.kits } : {}),
+      ...(kits ? { kits, ...(member ? { anyKits: true } : {}) } : {}),
     });
     const staff = member ? { name: member.displayName, soulOverride: await this.staff!.soulOverride(member) } : undefined;
     const conn = this.workers.get(input.worker);
@@ -400,6 +667,17 @@ export class Hub {
     const projects = await listProjects<{ id: string }>(t3);
     if (!projects.some((p) => p.id === input.project)) throw new Error(`project ${input.project} not found on ${input.worker}`);
 
+    const deptId = input.department ?? "general";
+    const dept = deptId !== "general" ? this.departments.get(deptId) : null;
+    const effectiveMcps = [...new Set([...kitServers(loadout), ...(dept?.default_mcps ?? []), ...(input.mcps ?? [])])];
+    if (input.workspace === "root" && (member || input.kits?.length || effectiveMcps.length || Object.keys(loadout.mcpServers).length)) {
+      throw new Error("Staff, explicit kits and MCPs need a dedicated worktree. Root jobs receive no Studio kit files.");
+    }
+    if (effectiveMcps.length) {
+      await this.equipGateway(loadout, effectiveMcps, "preview");
+      if (!conn.local && ["localhost","127.0.0.1","[::1]"].includes(new URL(this.gatewayBaseUrl!).hostname))
+        throw new Error("Remote workers need a reachable STUDIO_GATEWAY_URL");
+    }
     // Check the loadout can be enforced on this runtime before anything is created.
     const dry = compileLoadout({ loadout, provider, existing: () => undefined });
     if (!dry.launchable) {
@@ -408,10 +686,17 @@ export class Hub {
     }
 
     const instanceId = INSTANCE[provider];
-    // A staff member's model only applies on its own harness; elsewhere the Role's or T3's default.
+    // Precedence: explicit job override → staff member's model → role routing rule →
+    // role default (if available) → provider-agnostic tier resolution → T3's first model.
+    const available = conn.models[instanceId];
+    const explicitModel = input.model?.trim() || null;
     const staffModel = member && member.runtime === provider ? member.model : null;
-    const model = staffModel ?? dry.model ?? conn.models[instanceId]?.[0] ?? null;
-    const memoryBrief = input.workspace === "root" ? "" : await this.workflow.memoryBrief(input.worker, input.project, loadout.role.manifest);
+    const routeApplies = Boolean(route && (!route.provider || route.provider === provider));
+    const routedModel = routeApplies && route?.model && (!available?.length || available.includes(route.model)) ? route.model : null;
+    const roleModel = dry.model && (!available?.length || available.includes(dry.model)) ? dry.model : null;
+    const model = explicitModel ?? staffModel ?? routedModel ?? roleModel ?? resolveModelForTier(provider, dry.tier, available) ?? available?.[0] ?? null;
+    const effort = input.effort?.trim() || (routeApplies ? route?.effort : undefined) || dry.effort;
+    const memoryBrief = input.workspace === "root" ? "" : await this.workflow.memoryBrief(input.worker, input.project, loadout.role.manifest, deptId);
     const jobId = this.dispatcher.createJob({
       project: input.project,
       title: input.title,
@@ -419,7 +704,9 @@ export class Hub {
       ...(input.kind ? { kind: input.kind } : {}),
       ...(input.reviewsAttempt ? { reviewsAttempt: input.reviewsAttempt } : {}),
       ...(input.targetJob ? { targetJob: input.targetJob } : {}),
-      ...(input.autoReview === false ? { autoReview: false } : {}),
+      ...(input.autoReview !== undefined ? { autoReview: input.autoReview } : {}),
+      department: deptId,
+      deliverableType: input.deliverableType ?? "git_branch",
     });
     // Every piece of work is on the board, whoever started it, so the board shows what is going on.
     let card = input.card;
@@ -445,18 +732,119 @@ export class Hub {
       snapshot: loadout.snapshot,
       staff: member?.name ?? null,
     });
+    if (input.workspace === "root") this.db.prepare("UPDATE attempts SET kit_delivery = ? WHERE id = ?").run("Root checkout · no kit files", attemptId);
+    // Freeze the initial memory brief & scheduling metadata on the Attempt.
+    this.db
+      .prepare("UPDATE attempts SET memory_brief = ?, background = ?, max_tokens = ?, max_wall_clock_ms = ? WHERE id = ?")
+      .run(
+        memoryBrief,
+        input.background ? 1 : 0,
+        input.maxTokens ?? (input.background ? this.policy.maxTaskTokens || null : null),
+        input.maxWallClockMs ?? (input.background ? this.policy.maxTaskWallClockMs || null : null),
+        attemptId,
+      );
 
+    // Mint a task-scoped Hub MCP Gateway grant whenever task or department default MCPs are requested.
+    if (effectiveMcps.length) {
+      const grant = createSessionGrant(this.db, {
+        attemptId,
+        department: deptId,
+        mcps: effectiveMcps,
+        preset: loadout.permissions.preset,
+      });
+      this.db.prepare("UPDATE attempts SET gateway_token = ? WHERE id = ?").run(grant.token, attemptId);
+    }
+
+    // Persist plain JSON descriptors instead of Loadout (whose skills are Maps that do not survive
+    // JSON round-tripping through SQLite).
     const setup = {
       instanceId,
       ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       runtimeMode: dry.runtimeMode,
       ...(input.baseRef ? { baseRef: input.baseRef } : {}),
       workspace: input.workspace ?? "worktree",
-      loadout, provider, memoryBrief, staff,
+      role: loadout.role.manifest.name,
+      kits: loadout.kits.map((k) => k.manifest.name),
+      anyKits: Boolean(member),
+      provider,
+      memoryBrief,
+      staff,
     };
     this.db.prepare("INSERT INTO pending_launches (attempt_id, setup) VALUES (?, ?)").run(attemptId, JSON.stringify(setup));
     void this.launchQueued().catch((e) => console.error("queue check failed:", e));
     return { jobId, attemptId };
+  }
+
+  /** Direct one-line dispatch to a project without going through Studio Manager chat. */
+  async quickDispatch(input: {
+    project: string;
+    brief: string;
+    title?: string;
+    role?: string;
+    staff?: string;
+    kits?: string[];
+    provider?: Provider;
+    model?: string | null;
+    autoReview?: boolean;
+  }) {
+    const [worker, ...rest] = input.project.split("/");
+    const projectId = rest.join("/");
+    if (!worker || !projectId) throw new Error('project must be "<computer>/<projectId>"');
+    const brief = input.brief?.trim();
+    if (!brief) throw new Error("brief is required");
+    const role = input.role ?? "engineer";
+    const staff = input.staff ?? (await this.freeStaff(role))?.name;
+    const title = input.title?.trim() || brief.replace(/\s+/g, " ").slice(0, 72);
+    return this.startJob({
+      worker,
+      project: projectId,
+      title,
+      brief,
+      ...(staff ? { staff } : { role }),
+      ...(input.kits ? { kits: input.kits } : {}),
+      ...(input.provider ? { provider: input.provider } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.autoReview !== undefined ? { autoReview: input.autoReview } : {}),
+      by: "you",
+    });
+  }
+
+  /** Central Hub MCP Registry (~/.config/studio/mcps.yaml). */
+  async mcpRegistry(): Promise<McpRegistry> {
+    if (!this.homeDir) return {};
+    return loadMcpRegistry(this.homeDir);
+  }
+
+  async registerMcp(name: string, entry: RegistryMcpEntry): Promise<McpRegistry> {
+    if (!this.homeDir) throw new Error("this hub has no home folder for mcps.yaml");
+    return upsertMcpServer(this.homeDir, name, entry);
+  }
+
+  /** Hot-swap the MCP servers granted to a live Attempt's gateway session without restarting its thread. */
+  async grantMcps(
+    attemptId: string,
+    mcps: string[],
+    opts: { allowTools?: string[]; denyTools?: string[]; approvalTools?: string[] } = {},
+  ) {
+    const a = this.dispatcher.get(attemptId);
+    const existing = getSessionGrantByAttempt(this.db, a.id);
+    await this.checkServers(mcps);
+    if (existing) {
+      return updateSessionGrant(this.db, existing.token, {
+        mcps,
+        ...(opts.allowTools ? { allowTools: opts.allowTools } : {}),
+        ...(opts.denyTools ? { denyTools: opts.denyTools } : {}),
+        ...(opts.approvalTools ? { approvalTools: opts.approvalTools } : {}),
+        threadId: a.thread_id,
+      });
+    }
+    throw new Error("This thread has no Studio gateway. Start a fresh job with an MCP kit.");
+  }
+
+  /** Aggregated token spend & estimated cost across persisted attempts. */
+  tokenSummary() {
+    return tokenBreakdown(this.db);
   }
 
   /** Running jobs block a deferred update; queued jobs can wait safely across the restart. */
@@ -475,27 +863,76 @@ export class Hub {
       // its machine to re-check about once a minute; a later tick sees the answer.
       for (const w of new Set(queued.filter((a) => a.capacity_wait).map((a) => a.worker))) void this.checkUsage(w, 60_000);
       const usage = await this.usage();
+      // Track active concurrency across preparing / running / awaiting_input attempts.
+      const activeRows = this.db
+        .prepare(
+          `SELECT a.worker, j.project FROM attempts a JOIN jobs j ON j.id = a.job_id
+           WHERE a.state IN ('preparing', 'running', 'awaiting_input')`,
+        )
+        .all() as Array<{ worker: string; project: string }>;
+      let globalActive = activeRows.length;
+      const byWorker = new Map<string, number>();
+      const byProject = new Map<string, number>();
+      for (const r of activeRows) {
+        byWorker.set(r.worker, (byWorker.get(r.worker) ?? 0) + 1);
+        const pk = `${r.worker}/${r.project}`;
+        byProject.set(pk, (byProject.get(pk) ?? 0) + 1);
+      }
+
       for (const a of queued) {
         if (this.launchesPaused) break;
         const conn = this.workers.get(a.worker);
         if (!conn?.t3) continue;
+        const jobRow = this.db.prepare("SELECT project FROM jobs WHERE id = ?").get(a.job_id) as { project: string } | undefined;
+        const projKey = `${a.worker}/${jobRow?.project ?? ""}`;
+        if (
+          globalActive >= this.policy.maxGlobalConcurrent ||
+          (byWorker.get(a.worker) ?? 0) >= this.policy.maxPerWorker ||
+          (byProject.get(projKey) ?? 0) >= this.policy.maxPerProject
+        ) {
+          continue;
+        }
         const report = usage.find((u) => u.harness === a.provider && (u.worker === a.worker || u.workers?.includes(a.worker)));
-        const exhausted = report?.windows.some((w) => w.usedPercent >= 100);
+        const limitPct = a.background ? this.policy.backgroundReservePercent : this.policy.hardLimitPercent;
+        const exhausted = report?.windows.some((w) => w.usedPercent >= limitPct);
         if (exhausted && !a.capacity_wait) {
           this.db.prepare("UPDATE pending_launches SET capacity_wait = 1 WHERE attempt_id = ?").run(a.id);
-          this.note(a, "queued until the provider confirms usage capacity is available");
+          this.note(
+            a,
+            a.background
+              ? `paused until provider usage drops below the ${limitPct}% background reserve`
+              : "queued until the provider confirms usage capacity is available",
+          );
         }
-        if (exhausted || (a.capacity_wait && !capacityAvailable(report))) continue;
+        if (exhausted || (a.capacity_wait && !capacityAvailable(report, Date.now(), limitPct))) continue;
         // A cancellation may have arrived while usage was being refreshed.
         if (this.dispatcher.get(a.id).state !== "queued") continue;
+        globalActive += 1;
+        byWorker.set(a.worker, (byWorker.get(a.worker) ?? 0) + 1);
+        byProject.set(projKey, (byProject.get(projKey) ?? 0) + 1);
         const saved = JSON.parse(a.setup) as LaunchSetup & {
-          loadout: Awaited<ReturnType<typeof loadLoadout>>; provider: Provider; memoryBrief: string;
+          role?: string;
+          kits?: string[];
+          anyKits?: boolean;
+          loadout?: Awaited<ReturnType<typeof loadLoadout>>;
+          provider: Provider;
+          memoryBrief: string;
           staff?: { name: string; soulOverride?: string };
+          gatewayToken?: string;
         };
-        const { loadout, provider, memoryBrief, staff, ...setup } = saved;
+        const { role: savedRole, kits: savedKits, anyKits, loadout: _legacyLoadout, provider, memoryBrief, staff, gatewayToken: _legacyToken, ...setup } = saved;
         if (setup.workspace !== "root") setup.prepare = async (worktree) => {
-          await this.deliverKit(conn, { loadout, provider, memoryBrief, staff, worktree });
+          // Record worktree before overlay delivery so partial failures are still tracked for cleanup.
           this.db.prepare("UPDATE attempts SET worktree_path = ? WHERE id = ?").run(worktree, a.id);
+          const roleName = savedRole ?? a.role ?? "";
+          const kitNames = savedKits ?? (a.kits ? (JSON.parse(a.kits) as string[]) : undefined);
+          const loadout = await loadLoadout({
+            rolesDir: this.rolesDirs,
+            kitsDir: this.kitsDirs,
+            role: roleName,
+            ...(kitNames ? { kits: kitNames, anyKits: anyKits ?? true } : {}),
+          });
+          await this.deliverKit(conn, { attemptId: a.id, loadout, provider, memoryBrief, staff, worktree });
         };
         void this.dispatcher.launch(a.id, setup).catch((e) => console.error("queued launch failed:", e));
       }
@@ -506,19 +943,25 @@ export class Hub {
   private async deliverKit(
     conn: WorkerConn,
     k: {
-      loadout: Awaited<ReturnType<typeof loadLoadout>>;
+      attemptId: string;
+      loadout: Equipped;
       provider: Provider;
       memoryBrief: string;
       staff: { name: string; soulOverride?: string | undefined } | undefined;
       worktree: string;
     },
   ) {
+    const a = this.dispatcher.get(k.attemptId);
+    if (a.snapshot && a.snapshot !== k.loadout.snapshot) throw new Error("Role or kit changed since assignment. Start a fresh job to use the new tools.");
+    const grant = getSessionGrantByAttempt(this.db, a.id);
+    if (grant) await this.equipGateway(k.loadout, grant.mcps, grant.token);
     if (conn.local) {
       // Compile against the real worktree so tracked project files are respected.
       const result = compileLoadout({
         loadout: k.loadout,
         provider: k.provider,
         existing: await scanWorktree(k.worktree),
+        userTools: await userTools(k.provider),
         memoryBrief: k.memoryBrief,
         ...(k.staff ? { staff: k.staff } : {}),
       });
@@ -533,24 +976,16 @@ export class Hub {
         ...(k.staff ? { staff: k.staff } : {}),
       });
     }
+    const delivery = { skills: [...k.loadout.skills.keys()], direct: Object.keys(k.loadout.mcpServers).filter(n => n !== "studio-gw") };
+    this.db.prepare("UPDATE attempts SET kit_delivery = ? WHERE id = ?").run(JSON.stringify(delivery), a.id);
   }
 
-  /**
-   * Put a failed or stopped agent back to work in the same thread and worktree, e.g. after a
-   * subscription limit. Its Kit goes back in (it was removed when the job ended), and it is told
-   * to carry on where it stopped. The Attempt is watched again from here.
-   */
-  async restart(attemptId: string, note?: string) {
-    if (this.launchesPaused) throw new Error("An update is scheduled; cancel it before restarting work.");
-    const a = this.dispatcher.get(attemptId);
-    if (!["failed", "stopped", "status_unknown"].includes(a.state)) throw new Error(`this agent is ${a.state.replace("_", " ")}, not stopped or failed`);
-    if (!a.thread_id) throw new Error("this attempt never started a thread; start the job again instead");
-    const conn = this.workers.get(a.worker);
-    if (!conn?.t3) throw new Error(`computer ${a.worker} is offline`);
-    if (!conn.local && !conn.t3.rpc) throw new Error(`computer ${a.worker} was paired without RPC access; pair it again`);
+  private async restoreKit(a: Attempt, conn: WorkerConn) {
+    if (a.kit_delivery === "Setup failed") throw new Error("This thread never received its brief. Fix the kit and start a new job.");
     const job = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(a.job_id) as unknown as Job;
     if (job.kind !== "integration" && a.role && !a.worktree_path) {
-      const { thread } = await conn.t3.call<{ thread: { worktreePath: string | null } }>("t3_thread_read", { threadId: a.thread_id, limit: 1 });
+      const { thread } = await conn.t3!.call<{ thread: { worktreePath: string | null } }>("t3_thread_read", { threadId: a.thread_id, limit: 1 });
+      if (!thread.worktreePath && (a.gateway_token || a.kit_delivery?.startsWith("{"))) throw new Error("Missing original kit worktree");
       if (thread.worktreePath) {
         const member = a.staff ? await this.staff?.get(a.staff).catch(() => null) : null;
         const loadout = await loadLoadout({
@@ -561,11 +996,28 @@ export class Hub {
           anyKits: true,
         });
         const staff = member ? { name: member.displayName, soulOverride: await this.staff!.soulOverride(member) } : undefined;
-        const memoryBrief = await this.workflow.memoryBrief(a.worker, job.project, loadout.role.manifest);
-        await this.deliverKit(conn, { loadout, provider: a.provider as Provider, memoryBrief, staff, worktree: thread.worktreePath });
+        // Reuse the frozen memoryBrief from launch so the system prompt prefix stays cache-warm.
+        const memoryBrief = a.memory_brief ?? (await this.workflow.memoryBrief(a.worker, job.project, loadout.role.manifest));
+        await this.deliverKit(conn, { attemptId: a.id, loadout, provider: a.provider as Provider, memoryBrief, staff, worktree: thread.worktreePath });
         this.db.prepare("UPDATE attempts SET worktree_path = ? WHERE id = ?").run(thread.worktreePath, a.id);
       }
     }
+  }
+
+  /**
+   * Put a failed or stopped agent back to work in the same thread and worktree, e.g. after a
+   * subscription limit. Its Kit goes back in (it was removed when the job ended), and it is told
+   * to carry on where it stopped. The Attempt is watched again from here.
+   */
+  async restart(attemptId: string, note?: string) {
+    if (this.launchesPaused) throw new Error("An update is scheduled; cancel it before restarting work.");
+    const a = this.dispatcher.get(attemptId);
+    if (!["failed", "stopped", "status_unknown", "capacity_paused"].includes(a.state)) throw new Error(`this agent is ${a.state.replace("_", " ")}, not stopped or failed`);
+    if (!a.thread_id) throw new Error("this attempt never started a thread; start the job again instead");
+    const conn = this.workers.get(a.worker);
+    if (!conn?.t3) throw new Error(`computer ${a.worker} is offline`);
+    if (!conn.local && !conn.t3.rpc) throw new Error(`computer ${a.worker} was paired without RPC access; pair it again`);
+    await this.restoreKit(a, conn);
     const n = (this.db.prepare("SELECT COUNT(*) AS n FROM attempt_log WHERE attempt_id = ? AND reason LIKE 'restarted%'").get(a.id) as { n: number }).n;
     await conn.t3.call("t3_thread_send", {
       threadId: a.thread_id,
@@ -580,7 +1032,70 @@ export class Hub {
     });
     const after = await conn.t3.call<{ thread: { updatedAt: string } }>("t3_thread_read", { threadId: a.thread_id, limit: 1 });
     this.dispatcher.reopen(a.id, `restarted by you${note ? `: ${note}` : ""}`, Date.parse(after.thread.updatedAt));
-    return this.dispatcher.get(a.id);
+    return publicAttempt(this.dispatcher.get(a.id));
+  }
+
+  /**
+   * Send a follow-up or fix into an existing thread (including completed `result_available` runs)
+   * while preserving its prompt-cache prefix. Optionally hot-swaps task MCPs via `session_grants`.
+   */
+  async continueAttempt(attemptId: string, message: string, opts: { mcps?: string[]; allowTools?: string[]; denyTools?: string[] } = {}) {
+    if (this.launchesPaused) throw new Error("An update is scheduled; cancel it before continuing work.");
+    const trimmed = message?.trim();
+    if (!trimmed) throw new Error("follow-up message is required");
+    const a = this.dispatcher.get(attemptId);
+    if (!["result_available", "failed", "stopped", "status_unknown", "capacity_paused"].includes(a.state)) {
+      throw new Error(`this agent is ${a.state.replace("_", " ")}, not idle or finished`);
+    }
+    if (!a.thread_id) throw new Error("this attempt never started a thread; start a new job instead");
+    const conn = this.workers.get(a.worker);
+    if (!conn?.t3) throw new Error(`computer ${a.worker} is offline`);
+    if (!conn.local && !conn.t3.rpc) throw new Error(`computer ${a.worker} was paired without RPC access; pair it again`);
+    if (opts.mcps) await this.grantMcps(a.id, opts.mcps, opts);
+    await this.restoreKit(a, conn);
+    const n = (this.db.prepare("SELECT COUNT(*) AS n FROM attempt_log WHERE attempt_id = ? AND reason LIKE 'continued%'").get(a.id) as { n: number }).n;
+    const mcpHint = opts.mcps?.length ? `\n\n(Task MCP tools updated: ${opts.mcps.join(", ")}. Call kit_tools_list if needed.)` : "";
+    await conn.t3.call("t3_thread_send", {
+      threadId: a.thread_id,
+      message: `${trimmed}${mcpHint}`,
+      clientRequestId: `${a.id}-continue-${n + 1}`,
+    });
+    const after = await conn.t3.call<{ thread: { updatedAt: string } }>("t3_thread_read", { threadId: a.thread_id, limit: 1 });
+    this.dispatcher.reopen(a.id, `continued: ${trimmed.slice(0, 80)}`, Date.parse(after.thread.updatedAt));
+    return publicAttempt(this.dispatcher.get(a.id));
+  }
+
+  /**
+   * Start a fresh Attempt seeded from a cold/stale Attempt's handoff report instead of paying full
+   * uncached input tokens on a long cold thread history.
+   */
+  async handoffFresh(attemptId: string, nextBrief: string, opts: { mcps?: string[]; kits?: string[]; title?: string } = {}) {
+    const a = this.dispatcher.get(attemptId);
+    const job = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(a.job_id) as unknown as Job;
+    let prior = "";
+    if (a.thread_id && this.workers.get(a.worker)?.t3) {
+      const read = await this.readThread(a).catch(() => undefined);
+      prior = (read?.items.filter((i) => i.type.includes("assistant") && i.text).at(-1)?.text ?? "").trim().slice(-3_000);
+    }
+    const brief = [
+      `Continuation of "${job.title}" (${a.result_commit ? `last commit ${a.result_commit}` : "no commit recorded"}).`,
+      ...(prior ? ["", "Prior handoff summary:", "---", prior, "---"] : []),
+      "",
+      "Next task:",
+      nextBrief.trim(),
+    ].join("\n");
+    return this.startJob({
+      worker: a.worker,
+      project: job.project,
+      title: opts.title ?? `Continue: ${job.title}`,
+      brief,
+      ...(a.staff ? { staff: a.staff } : { role: a.role ?? "engineer" }),
+      ...(opts.kits ? { kits: opts.kits } : {}),
+      ...(opts.mcps ? { mcps: opts.mcps } : {}),
+      ...(a.provider ? { provider: a.provider as Provider } : {}),
+      ...(a.result_commit ? { baseRef: a.result_commit } : {}),
+      by: "you",
+    });
   }
 
   /**
@@ -715,11 +1230,14 @@ export class Hub {
 
   /** What the hire wizard offers: souls, tools found on this computer, and agents to import. */
   async hireOptions() {
-    const [souls, tools, agents] = await Promise.all([this.staff?.souls() ?? [], discoverTools(), discoverAgents()]);
+    const [souls, tools, agents, registry] = await Promise.all([this.staff?.souls() ?? [], discoverTools(undefined, this.homeDir), discoverAgents(), this.mcpRegistry()]);
     return {
       souls,
       // Never send MCP env or headers to the browser: they may hold tokens.
-      mcp: tools.mcp.map(({ name, source, summary }) => ({ name, source, summary })),
+      mcp: [
+        ...Object.entries(registry).map(([name, entry]) => ({ name: "studio/" + name, source: "Studio gateway", summary: entry.description ?? entry.type })),
+        ...tools.mcp.map(({ name, source, config }) => ({ name, source, summary: config.type === "http" ? "HTTP" : "Local process" })),
+      ],
       skills: tools.skills.map(({ name, description, source }) => ({ name, description, source })),
       agents,
     };
@@ -728,7 +1246,11 @@ export class Hub {
   async hire(input: HireInput) {
     if (!this.staff) throw new Error("this hub has no staff folder");
     const { roles, kits } = await this.catalog();
-    return this.staff.hire(input, { roles: roles.map((r) => r.name), kits: kits.map((k) => k.name), workers: [...this.workers.keys()] });
+    if (input.from === "template" && input.kits === undefined)
+      input = { ...input, kits: roles.find(r => r.name === input.role)?.kits.default };
+    const member = await this.staff.hire(input, { roles: roles.map((r) => r.name), kits: kits.map((k) => k.name), workers: [...this.workers.keys()] });
+    this.catalogCache = undefined;
+    return member;
   }
 
   async fire(name: string) {
@@ -741,7 +1263,7 @@ export class Hub {
   }
 
   async cancel(attemptId: string) {
-    return this.dispatcher.cancel(attemptId);
+    return publicAttempt(await this.dispatcher.cancel(attemptId));
   }
 
   /** Attempt detail for the UI: state history, the thread's recent activity, and open requests. */
@@ -760,10 +1282,26 @@ export class Hub {
       if (a.state === "awaiting_input") requests = await this.openRequests(a.worker, a.thread_id, messages);
     }
     const worker = this.workers.get(a.worker)?.t3;
-    const tokens = worker && a.thread_id ? await readTokens(worker, a.thread_id) : null;
+    const liveTokens = worker && a.thread_id ? await readFullTokens(worker, a.thread_id, a.model) : null;
+    if (liveTokens) saveAttemptTokens(this.db, a.id, liveTokens);
+    const tokens = liveTokens ?? loadAttemptTokens(this.db, a.id);
     const held = this.db.prepare("SELECT capacity_wait FROM pending_launches WHERE attempt_id = ?").get(a.id) as { capacity_wait: number } | undefined;
     const queueReason = a.state !== "queued" ? null : this.launchesPaused ? "Waiting for the scheduled update" : held?.capacity_wait ? "Waiting for fresh provider data confirming usage capacity" : "Waiting for a connection and launch check";
-    return { attempt: a, history: this.dispatcher.history(attemptId), messages, requests, tokens, queueReason, t3Url: this.threadUrl(a.worker, a.thread_id) };
+    const idleMs = a.last_turn_at ? Math.max(0, Date.now() - a.last_turn_at) : null;
+    const grant = getSessionGrantByAttempt(this.db, a.id);
+    return {
+      attempt: publicAttempt(a),
+      history: this.dispatcher.history(attemptId),
+      messages,
+      requests,
+      tokens,
+      idleMs,
+      cacheStatus: cacheStatus(a.last_turn_at),
+      grantedMcps: grant?.mcps ?? [],
+      canSteer: !!worker && a.state === "running" && !a.cancel_requested && await supportsSteering(worker),
+      queueReason,
+      t3Url: this.threadUrl(a.worker, a.thread_id),
+    };
   }
 
   /** Approvals and questions the agent is blocked on. Read over RPC: MCP does not list approvals. */
@@ -805,7 +1343,7 @@ export class Hub {
     this.db
       .prepare("INSERT INTO attempt_log (attempt_id, at, from_state, to_state, reason) VALUES (?, ?, ?, ?, ?)")
       .run(a.id, Date.now(), a.state, a.state, `you answered a request ${via}: ${decision}`);
-    return this.dispatcher.reconcile(attemptId);
+    return publicAttempt(await this.dispatcher.reconcile(attemptId));
   }
 
   /** One reconciliation pass over open Attempts; removes Kit overlays from finished ones. */
@@ -829,11 +1367,129 @@ export class Hub {
       this.note(a, reason);
     }
     await this.readHandoffs();
+    await this.recordFinishedTokens();
     await this.startCrossChecks();
+    this.tasks.syncFromAttempts();
+    await this.scheduleReadyTasks();
+    await this.enforceReserveAndBudgets();
     await this.workflow.tick();
     await this.readActivity();
     this.checkUsageIfDue();
+    await this.mcpPool.reapIdle().catch(() => {});
     await this.notify();
+  }
+
+  /** Deterministically dispatch eligible `ready` SQLite DAG tasks without LLM middlemen. */
+  async scheduleReadyTasks(): Promise<number> {
+    if (this.launchesPaused) return 0;
+    this.tasks.promoteEligible();
+    const ready = this.tasks.readyQueue(10);
+    let started = 0;
+    for (const task of ready) {
+      const conn = this.workers.get(task.worker);
+      if (!conn?.t3) continue;
+      // Do not launch L2 tasks autonomously; route them to human Inbox first.
+      if (task.autonomy_tier === "L2") {
+        this.tasks.update(task.id, { status: "needs_you" });
+        continue;
+      }
+      try {
+        const staff = task.staff ?? (await this.freeStaff(task.role))?.name;
+        const { jobId, attemptId } = await this.startJob({
+          worker: task.worker,
+          project: task.project,
+          title: task.title,
+          brief: task.brief || task.title,
+          ...(staff ? { staff } : { role: task.role }),
+          ...(task.kits.length ? { kits: task.kits } : {}),
+          ...(task.mcps.length ? { mcps: task.mcps } : {}),
+          background: task.background,
+          maxTokens: task.max_tokens,
+          maxWallClockMs: task.max_wall_clock_ms,
+          department: task.department,
+          deliverableType: task.deliverable_type,
+          workspace: task.deliverable_type === "git_branch" ? "worktree" : "root",
+          by: "scheduler",
+        });
+        this.tasks.linkRun(task.id, jobId, attemptId);
+        started += 1;
+      } catch (e) {
+        console.error(`failed to schedule task ${task.id}: ${(e as Error).message}`);
+      }
+    }
+    return started;
+  }
+
+  /**
+   * Enforce the soft 75% reserve (graceful wrap-up nudge with wiggle room for active background
+   * tasks), circuit-breaker token/wall-clock caps, and automatic resume of `capacity_paused` runs.
+   */
+  async enforceReserveAndBudgets(now = Date.now()): Promise<void> {
+    const usage = this.usageCache?.data ?? (await this.usage().catch(() => [] as UsageReport));
+
+    // 1. Soft 75% reserve: nudge running background tasks once to wrap up cleanly and write a handoff.
+    const runningBg = this.db
+      .prepare("SELECT * FROM attempts WHERE state = 'running' AND background = 1 AND wrap_up_sent = 0 AND thread_id IS NOT NULL")
+      .all() as unknown as Attempt[];
+    for (const a of runningBg) {
+      const report = usage.find((u) => u.harness === a.provider && (u.worker === a.worker || u.workers?.includes(a.worker)));
+      const hitPct = report?.windows.find((w) => w.usedPercent >= this.policy.backgroundReservePercent)?.usedPercent;
+      if (hitPct === undefined) continue;
+      const t3 = this.workers.get(a.worker)?.t3;
+      if (!t3) continue;
+      // Record before sending so we never spam repeated wrap-up nudges.
+      this.db.prepare("UPDATE attempts SET wrap_up_sent = 1 WHERE id = ?").run(a.id);
+      const msg =
+        `Plan usage has reached ${Math.round(hitPct)}% (background reserve is ${this.policy.backgroundReservePercent}%). ` +
+        `Please wrap up your current logical step cleanly (save/commit work in progress), leave a clear Handoff block summarizing what is done and what remains so you can resume cleanly later, and then stop.`;
+      await t3
+        .call("t3_thread_send", {
+          threadId: a.thread_id!,
+          message: msg,
+          mode: "steer",
+          clientRequestId: `${a.id}-wrap-up`,
+        })
+        .catch(() => {});
+      this.note(a, `sent graceful wrap-up nudge at ${Math.round(hitPct)}% usage (reserve ${this.policy.backgroundReservePercent}%)`);
+    }
+
+    // 2. Per-attempt circuit breakers (wall-clock & token budget).
+    const active = this.db
+      .prepare("SELECT * FROM attempts WHERE state IN ('running', 'awaiting_input') AND (max_wall_clock_ms IS NOT NULL OR max_tokens IS NOT NULL)")
+      .all() as unknown as Attempt[];
+    for (const a of active) {
+      if (a.max_wall_clock_ms && a.launch_sent_at && now - a.launch_sent_at > a.max_wall_clock_ms) {
+        this.note(a, `circuit breaker tripped: exceeded wall-clock limit (${Math.round(a.max_wall_clock_ms / 60_000)}m)`);
+        await this.cancel(a.id);
+        continue;
+      }
+      if (a.max_tokens && a.thread_id) {
+        const t3 = this.workers.get(a.worker)?.t3;
+        const live = t3 ? await readFullTokens(t3, a.thread_id, a.model) : loadAttemptTokens(this.db, a.id);
+        const total = (live?.totalInput ?? 0) + (live?.totalOutput ?? 0);
+        if (live && total > a.max_tokens) {
+          saveAttemptTokens(this.db, a.id, live, now);
+          this.note(a, `circuit breaker tripped: exceeded token cap (${total} > ${a.max_tokens})`);
+          await this.cancel(a.id);
+        }
+      }
+    }
+
+    // 3. Auto-resume `capacity_paused` attempts once fresh capacity returns.
+    if (!this.launchesPaused) {
+      const paused = this.db
+        .prepare("SELECT * FROM attempts WHERE state = 'capacity_paused' AND thread_id IS NOT NULL")
+        .all() as unknown as Attempt[];
+      for (const a of paused) {
+        const report = usage.find((u) => u.harness === a.provider && (u.worker === a.worker || u.workers?.includes(a.worker)));
+        const limitPct = a.background ? this.policy.backgroundReservePercent : this.policy.hardLimitPercent;
+        if (capacityAvailable(report, now, limitPct)) {
+          await this.restart(a.id, "capacity restored; continuing from your handoff").catch((e) =>
+            console.error(`auto-resume ${a.id} failed: ${(e as Error).message}`),
+          );
+        }
+      }
+    }
   }
 
   /** Post what changed (needs you, finished, failed, machine down) to the notification webhook. */
@@ -996,6 +1652,25 @@ export class Hub {
     }
   }
 
+  /** Persist token counts for finished Attempts so history survives offline workers or T3 pruning. */
+  private async recordFinishedTokens() {
+    const due = this.db
+      .prepare(
+        `SELECT a.* FROM attempts a
+         WHERE a.thread_id IS NOT NULL
+           AND a.state IN ('stopped', 'failed', 'result_available')
+           AND NOT EXISTS (SELECT 1 FROM attempt_tokens t WHERE t.attempt_id = a.id)`,
+      )
+      .all() as unknown as Attempt[];
+    for (const a of due) {
+      const t3 = this.workers.get(a.worker)?.t3;
+      if (!t3) continue;
+      const summary = await readFullTokens(t3, a.thread_id!, a.model);
+      if (summary) saveAttemptTokens(this.db, a.id, summary);
+      this.db.prepare("UPDATE attempts SET last_turn_at = COALESCE(last_turn_at, last_observed_at, ?) WHERE id = ?").run(Date.now(), a.id);
+    }
+  }
+
   /** Start a cross-check for every finished Job that wants one and does not have one yet. */
   private async startCrossChecks() {
     const due = this.db
@@ -1018,10 +1693,20 @@ export class Hub {
   }
 
   private async startCrossCheck(a: Attempt) {
-    const job = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(a.job_id) as { project: string; title: string; brief: string };
+    const job = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(a.job_id) as {
+      project: string;
+      title: string;
+      brief: string;
+      deliverable_type?: string;
+    };
+    if (job.deliverable_type && job.deliverable_type !== "git_branch") {
+      this.db.prepare("UPDATE attempts SET review_note = ? WHERE id = ?").run(`skipped: non-git deliverable (${job.deliverable_type})`, a.id);
+      return;
+    }
     const conn = this.workers.get(a.worker)!;
     const t3 = conn.t3!;
-    const { thread } = await this.readThread(a);
+    const read = await this.readThread(a);
+    const { thread } = read;
     if (!thread.branch || !thread.worktreePath) throw new Error("the job's thread has no branch to review");
     if (!t3.rpc) throw new Error(`worker ${a.worker} was paired without RPC access`);
     const status = await t3.rpc.call<{ branchChanges?: { baseRef?: string }; aheadCount?: number; hasWorkingTreeChanges?: boolean }>(
@@ -1033,33 +1718,45 @@ export class Hub {
 
     // Prefer the other harness for a real second opinion. Codex cannot take a Kit on remote
     // workers yet (AGENTS.override.md would be committable there).
-    // Claude and Codex review each other; OpenCode's work goes to Claude, then Codex.
-    const order: Provider[] = a.provider === "claude" ? ["codex", "opencode"] : ["claude", "codex", "opencode"];
+    const order: Provider[] =
+      a.provider === "claude"
+        ? ["codex", "commandcode-api", "commandcode", "opencode"]
+        : ["claude", "codex", "commandcode-api", "commandcode", "opencode"];
     const canRun = (p: Provider) => conn.models[INSTANCE[p]] !== undefined && (conn.local || p !== "codex");
+    const criticRoute = this.roleRouting["critic"]?.provider;
     // A hired Code Critic who is free does the review, on another harness when one is hired; only
     // when no critic is free does Studio bring in someone for this one job.
     const critic = await this.freeStaff("critic", (m) => m.runtime !== a.provider && canRun(m.runtime));
     const provider: Provider =
-      critic && canRun(critic.runtime) ? critic.runtime : (order.find((p) => p !== a.provider && canRun(p)) ?? (a.provider as Provider));
+      critic && canRun(critic.runtime)
+        ? critic.runtime
+        : criticRoute && criticRoute !== a.provider && canRun(criticRoute)
+          ? criticRoute
+          : (order.find((p) => p !== a.provider && canRun(p)) ?? (a.provider as Provider));
+
+    const lastMsg = (read.items.filter((i) => i.type.includes("assistant") && i.text).at(-1)?.text ?? "").trim();
+    const handoffExcerpt = lastMsg ? lastMsg.slice(-2_500) : "";
 
     const brief = [
-      `Cross-check another agent's work. Review the changes on branch \`${thread.branch}\` since it left \`${base}\`` +
-        ` (\`git log ${base}..HEAD\`, \`git diff ${base}...HEAD\`).`,
+      `Cross-check another agent's work from its diff and handoff notes—do not re-explore unrelated parts of the repository.`,
+      `Review the changes on branch \`${thread.branch}\` since it left \`${base}\` (\`git log ${base}..HEAD\`, \`git diff ${base}...HEAD\`).`,
       a.result_commit ? `The agent reported its final commit as ${a.result_commit}.` : "The agent did not report a commit.",
       status.hasWorkingTreeChanges
         ? "The agent left uncommitted changes in its own worktree; they are not part of this review. Report that as a finding."
         : "",
-      "Run the project's tests and checks if it has any, and report the commands and results.",
+      "Run the project's tests and checks if code changed, and report the commands and results.",
       "",
       "The original job brief:",
       "---",
       job.brief,
       "---",
+      ...(handoffExcerpt ? ["", "The agent's handoff report:", "---", handoffExcerpt, "---"] : []),
       "",
-      "Acceptance criteria:",
-      "- Each acceptance criterion of the original brief is assessed against the commit",
-      "- Findings are ranked, with defects separated from suggestions",
-      "- The handoff contains Verdict: APPROVE or Verdict: CHANGES REQUESTED",
+      "Acceptance criteria & stopping rule:",
+      "- Assess each acceptance criterion against the diff",
+      "- Separate P0/P1 defects (bugs, broken criteria, security/data loss) from P2 polish suggestions",
+      "- Only return Verdict: CHANGES REQUESTED for P0/P1 defects; P2 suggestions alone must still Verdict: APPROVE",
+      "- End with Verdict: APPROVE or Verdict: CHANGES REQUESTED",
     ]
       .filter((l, i, all) => l !== "" || all[i - 1] !== "")
       .join("\n");
@@ -1094,9 +1791,9 @@ export type UsageReport = Array<{
   checkedAt: string | null;
 }>;
 
-export function capacityAvailable(report: UsageReport[number] | undefined, now = Date.now()) {
+export function capacityAvailable(report: UsageReport[number] | undefined, now = Date.now(), maxUsedPercent = 100) {
   return Boolean(report?.checkedAt && now - Date.parse(report.checkedAt) <= 120_000 && Date.parse(report.checkedAt) <= now && report.windows.length &&
-    report.windows.every((w) => Number.isFinite(w.usedPercent) && w.usedPercent < 100 && (!w.resetsAt || Date.parse(w.resetsAt) > now)));
+    report.windows.every((w) => Number.isFinite(w.usedPercent) && w.usedPercent < maxUsedPercent && (!w.resetsAt || Date.parse(w.resetsAt) > now)));
 }
 
 /** Reject when `promise` takes longer than `ms`; the work itself carries on. */
@@ -1137,4 +1834,31 @@ export function describeToolCall(t: TurnItem): string {
     return line === t.title ? line : `${line}${why}`;
   }
   return "";
+}
+
+function sanitizeRoute(raw: RoleRoute): RoleRoute | null {
+  const out: RoleRoute = {};
+  if (raw.provider) {
+    if (!(PROVIDERS as readonly string[]).includes(raw.provider)) {
+      throw new Error(`unknown provider "${raw.provider}" (expected one of: ${PROVIDERS.join(", ")})`);
+    }
+    out.provider = raw.provider;
+  }
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  if (model) out.model = model;
+  const effort = typeof raw.effort === "string" ? raw.effort.trim() : "";
+  if (effort) out.effort = effort;
+  return Object.keys(out).length ? out : null;
+}
+
+function sanitizeRoleRouting(raw: Record<string, RoleRoute>): Record<string, RoleRoute> {
+  const out: Record<string, RoleRoute> = {};
+  for (const [role, route] of Object.entries(raw)) {
+    if (!route || typeof route !== "object") continue;
+    try {
+      const clean = sanitizeRoute(route);
+      if (clean) out[role] = clean;
+    } catch {}
+  }
+  return out;
 }

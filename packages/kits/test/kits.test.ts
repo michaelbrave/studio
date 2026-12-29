@@ -208,3 +208,51 @@ test("opencode: MCP servers use OpenCode's shape and {env:VAR} references", asyn
   assert.deepEqual(config.mcp.docs, { type: "remote", url: "https://x/mcp", enabled: true, headers: { Authorization: "Bearer {env:DOCS_TOKEN}" } });
   assert.deepEqual(config.mcp.local, { type: "local", command: ["npx", "-y", "thing"], enabled: true });
 });
+
+test("commandcode and commandcode-api: compile instructions, skills, MCP, and permissions without touching tracked AGENTS.md", async () => {
+  const lo = await loadout("engineer");
+  for (const provider of ["commandcode", "commandcode-api"] as const) {
+    const result = compileLoadout({
+      loadout: lo,
+      provider,
+      existing: (p) => (p === "AGENTS.md" ? { tracked: true, content: "# Project rules" } : undefined),
+    });
+    assert.equal(result.launchable, true);
+    assert.ok(!result.files.some((f) => f.path === "AGENTS.md"));
+    const roleDoc = result.files.find((f) => f.path === ".commandcode/AGENTS.md");
+    assert.ok(roleDoc, `${provider} writes .commandcode/AGENTS.md`);
+    assert.match(roleDoc.content, /Software Engineer/);
+    assert.ok(result.files.some((f) => f.path.startsWith(".commandcode/skills/handoff-report/")));
+    const settings = JSON.parse(result.files.find((f) => f.path === ".commandcode/settings.local.json")!.content);
+    assert.ok(settings.permissions.deny.includes("Bash(git push*)"));
+    assert.equal(result.model, undefined, "the role's Claude model must not be sent to Command Code");
+  }
+});
+
+test("commandcode: tracked .commandcode/settings.local.json with deny rules blocks launch", async () => {
+  const lo = await loadout("engineer");
+  const blocked = compileLoadout({
+    loadout: lo,
+    provider: "commandcode-api",
+    existing: (p) => (p === ".commandcode/settings.local.json" ? { tracked: true, content: "{}" } : undefined),
+  });
+  assert.equal(blocked.launchable, false);
+  assert.equal(blocked.report.find((r) => r.feature === "permissions")?.status, "unsupported");
+});
+
+test("local worker overrides suppress inherited tools without suppressing the worker's kit", async () => {
+  const base = await loadout("worker");
+  const userTools = { servers: ["blender"], skills: ["C:\\Users\\test\\.agents\\skills\\sculpt\\SKILL.md"] };
+  const compile = (provider: "codex" | "claude") => compileLoadout({ loadout: base, provider, existing: none, userTools });
+  const codex = compile("codex");
+  const config = codex.files.find(f => f.path === ".codex/config.toml")!.content;
+  assert.match(config, /\[mcp_servers\."blender"\]\nenabled = false/);
+  assert.match(config, /\[\[skills.config\]\]\npath = .*sculpt.*\nenabled = false/);
+  assert.ok(codex.files.some(f => f.path === ".agents/skills/handoff-report/SKILL.md"));
+  const claude = JSON.parse(compile("claude").files.find(f => f.path === ".claude/settings.local.json")!.content);
+  assert.ok(claude.permissions.deny.includes("mcp__blender"));
+  assert.ok(claude.permissions.deny.includes("Skill(sculpt)"));
+  const conflict = compileLoadout({ loadout: base, provider: "codex", userTools,
+    existing: p => p === ".codex/config.toml" ? { tracked: true, content: "" } : undefined });
+  assert.equal(conflict.launchable, false);
+});

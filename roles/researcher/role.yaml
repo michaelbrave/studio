@@ -1,0 +1,24 @@
+name: researcher
+version: "0.1"
+title: Researcher
+department: General
+domain: core
+description: Read-only autonomous researcher for market, competitor, technical, and backlog analysis. Safe for L0 background runs.
+runtime: { preferred: claude, fallback: [codex, opencode] }
+model: { default: claude-sonnet-5-5, tier: standard, effort: low }
+soul: soul.md
+rules: rules.md
+permissions:
+  preset: read-only
+  deny: ["Edit", "Write", "NotebookEdit", "Bash(git push*)"]
+kits:
+  default: [handoff, guardrails-read]
+  optional: [seo-audit, campaign-brief]
+memory:
+  read: ["studio/", "projects/{project}/"]
+  write: ["projects/{project}/inbox/"]
+ui:
+  color: "#16a085"
+game:
+  points: [design]
+  categories: [research]

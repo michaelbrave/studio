@@ -206,3 +206,10 @@ test("an idle agent on a machine that is down shows as offline", () => {
   const scene = buildScene(input([], { staff: [ADA], workers: [{ name: "local", online: false, error: "down", local: true }] }));
   assert.equal(scene.agents[0]!.pose, "offline");
 });
+
+test("a full room keeps waiting and failed agents in the roster and counters", () => {
+  const scene = buildScene(input([...Array.from({ length: 8 }, () => job("running")), job("awaiting_input"), job("failed")]));
+  assert.equal(scene.agents.length, 10);
+  assert.deepEqual(scene.agents.filter(a => a.desk === null).map(a => a.pose), ["waiting", "failed"]);
+  assert.equal(Object.keys(scene.seats).length, 8);
+});

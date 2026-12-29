@@ -35,6 +35,8 @@ export interface Job {
   target_job: string | null;
   milestone: Milestone | null;
   integrated_commit: string | null;
+  department: string;
+  deliverable_type: string;
   created_at: number;
 }
 
@@ -74,6 +76,21 @@ export interface Attempt {
   staff: string | null;
   /** When you first opened the finished Attempt in Studio; until then it shows as waiting for you. */
   seen_at: number | null;
+  /** Timestamp of the last completed/observed turn on this thread (for prompt-cache TTL tracking). */
+  last_turn_at: number | null;
+  /** Frozen memory brief used at thread start (reused on resume to preserve prompt cache). */
+  memory_brief: string | null;
+  /** Hub MCP Gateway session token bound to this Attempt, if any. */
+  gateway_token: string | null;
+  gateway_seen_at?: number | null;
+  kit_delivery?: string | null;
+  /** 1 for autonomous/background tasks subject to soft 75% reserve; 0 for interactive work. */
+  background: number;
+  /** 1 once a graceful wrap-up nudge has been sent at the soft reserve threshold. */
+  wrap_up_sent: number;
+  /** Optional per-attempt circuit-breaker caps. */
+  max_tokens: number | null;
+  max_wall_clock_ms: number | null;
   created_at: number;
 }
 
@@ -88,11 +105,24 @@ export function openDb(path = ":memory:"): DatabaseSync {
       title TEXT NOT NULL,
       brief TEXT NOT NULL,
       reviews_attempt TEXT,
-      auto_review INTEGER NOT NULL DEFAULT 1,
+      auto_review INTEGER NOT NULL DEFAULT 0,
       kind TEXT NOT NULL DEFAULT 'work',
       target_job TEXT,
       milestone TEXT,
       integrated_commit TEXT,
+      department TEXT NOT NULL DEFAULT 'general',
+      deliverable_type TEXT NOT NULL DEFAULT 'git_branch',
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS departments (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      pack TEXT NOT NULL DEFAULT 'core',
+      description TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '#4a8fe7',
+      daily_token_budget INTEGER,
+      autonomy_level TEXT NOT NULL DEFAULT 'L1',
+      default_mcps TEXT NOT NULL DEFAULT '[]',
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS attempts (
@@ -120,7 +150,72 @@ export function openDb(path = ":memory:"): DatabaseSync {
       review_note TEXT,
       staff TEXT,
       seen_at INTEGER,
+      last_turn_at INTEGER,
+      memory_brief TEXT,
+      gateway_token TEXT,
+      background INTEGER NOT NULL DEFAULT 0,
+      wrap_up_sent INTEGER NOT NULL DEFAULT 0,
+      max_tokens INTEGER,
+      max_wall_clock_ms INTEGER,
       created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      department TEXT NOT NULL DEFAULT 'general',
+      worker TEXT NOT NULL,
+      project TEXT NOT NULL,
+      title TEXT NOT NULL,
+      brief TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'engineer',
+      staff TEXT,
+      kits TEXT NOT NULL DEFAULT '[]',
+      mcps TEXT NOT NULL DEFAULT '[]',
+      deliverable_type TEXT NOT NULL DEFAULT 'git_branch',
+      autonomy_tier TEXT NOT NULL DEFAULT 'L1',
+      background INTEGER NOT NULL DEFAULT 1,
+      priority TEXT NOT NULL DEFAULT 'normal',
+      status TEXT NOT NULL DEFAULT 'backlog',
+      max_tokens INTEGER,
+      max_wall_clock_ms INTEGER,
+      retries INTEGER NOT NULL DEFAULT 0,
+      max_retries INTEGER NOT NULL DEFAULT 2,
+      job_id TEXT REFERENCES jobs(id),
+      attempt_id TEXT REFERENCES attempts(id),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS task_deps (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      depends_on TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      PRIMARY KEY (task_id, depends_on)
+    );
+    CREATE TABLE IF NOT EXISTS session_grants (
+      token TEXT PRIMARY KEY,
+      attempt_id TEXT REFERENCES attempts(id),
+      thread_id TEXT,
+      department TEXT,
+      mcps TEXT NOT NULL DEFAULT '[]',
+      allow_tools TEXT NOT NULL DEFAULT '[]',
+      deny_tools TEXT NOT NULL DEFAULT '[]',
+      approval_tools TEXT NOT NULL DEFAULT '[]',
+      preset TEXT NOT NULL DEFAULT 'workspace-write',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS attempt_tokens (
+      attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+      input INTEGER,
+      output INTEGER,
+      cached INTEGER,
+      cache_created INTEGER,
+      subagent_input INTEGER,
+      subagent_output INTEGER,
+      subagent_cached INTEGER,
+      subagent_cache_created INTEGER,
+      total_input INTEGER,
+      total_output INTEGER,
+      partial INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL,
+      updated_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS ratings (
       attempt_id TEXT NOT NULL REFERENCES attempts(id),
@@ -144,6 +239,8 @@ export function openDb(path = ":memory:"): DatabaseSync {
       provider TEXT,
       model TEXT,
       desk INTEGER NOT NULL DEFAULT 1,
+      last_status TEXT,
+      last_status_at INTEGER,
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS attempt_log (
@@ -173,9 +270,21 @@ function migrate(db: DatabaseSync) {
     ["review_note", "TEXT"],
     ["staff", "TEXT"],
     ["seen_at", "INTEGER"],
+    ["last_turn_at", "INTEGER"],
+    ["memory_brief", "TEXT"],
+    ["gateway_token", "TEXT"],
+    ["gateway_seen_at", "INTEGER"],
+    ["kit_delivery", "TEXT"],
+    ["background", "INTEGER NOT NULL DEFAULT 0"],
+    ["wrap_up_sent", "INTEGER NOT NULL DEFAULT 0"],
+    ["max_tokens", "INTEGER"],
+    ["max_wall_clock_ms", "INTEGER"],
   ] as const) {
     if (!columns.has(col)) db.exec(`ALTER TABLE attempts ADD COLUMN ${col} ${def}`);
   }
+  const chatColumns = new Set((db.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!chatColumns.has("last_status")) db.exec("ALTER TABLE chats ADD COLUMN last_status TEXT");
+  if (!chatColumns.has("last_status_at")) db.exec("ALTER TABLE chats ADD COLUMN last_status_at INTEGER");
   const jobColumns = new Set((db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((c) => c.name));
   if (!jobColumns.has("reviews_attempt")) db.exec("ALTER TABLE jobs ADD COLUMN reviews_attempt TEXT");
   // Jobs from before cross-checks existed are not reviewed retroactively.
@@ -187,4 +296,6 @@ function migrate(db: DatabaseSync) {
   for (const col of ["target_job", "milestone", "integrated_commit"]) {
     if (!jobColumns.has(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} TEXT`);
   }
+  if (!jobColumns.has("department")) db.exec("ALTER TABLE jobs ADD COLUMN department TEXT NOT NULL DEFAULT 'general'");
+  if (!jobColumns.has("deliverable_type")) db.exec("ALTER TABLE jobs ADD COLUMN deliverable_type TEXT NOT NULL DEFAULT 'git_branch'");
 }

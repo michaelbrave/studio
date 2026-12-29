@@ -18,8 +18,7 @@ const STEPS = [
   ["review", "Review"],
 ];
 // Claude Code agent files name a model family; pick the newest model of that family T3 offers.
-const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable"];
-const INSTANCE = { claude: "claudeAgent", codex: "codex", opencode: "opencode" };
+const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable", "deepseek-v4.1-flash"];
 const STARTER_SOUL = `You are calm, careful and direct. You read before you write, prefer the smallest change that works,
 and say plainly what you did not check. You keep your reports short.`;
 
@@ -87,7 +86,7 @@ const workerOf = () => state().workers.find((x) => x.name === w.worker);
 function harnesses() {
   const wk = workerOf();
   return Object.entries(state().harnesses).map(([id, hz]) => {
-    const p = wk?.providers.find((x) => x.id === INSTANCE[id]);
+    const p = wk?.providers.find((x) => x.id === (hz.instanceId ?? id));
     return { id, ...hz, available: !!p || !wk?.providers.length, models: p?.models ?? [] };
   });
 }
@@ -474,9 +473,10 @@ function stepSoul() {
 
 function stepTools() {
   const { h } = ctx;
-  const toggle = (set, name) => () => {
+  const toggle = (set, name) => e => {
     set.has(name) ? set.delete(name) : set.add(name);
-    render();
+    const row = e.currentTarget.closest(".tool");
+    row?.classList.toggle("on", set.has(name));
   };
   const kits = state().kits;
   const WIDGETS = { clipboard: "📋", shield: "🛡️", magnifier: "🔍", notebook: "📓", scales: "⚖️", gamepad: "🎮", cards: "🗂️", toolbox: "🧰" };
@@ -492,6 +492,11 @@ function stepTools() {
     "div",
     { class: "stack" },
     h("p", { class: "lead" }, "What does it carry?"),
+    h("p", { class: "muted" }, "Studio library skills and gateway tools follow this worker into its worktree. Global harness tools may still be available to everyone."),
+    h("input", { type: "search", placeholder: "Find a kit, MCP or skill", "aria-label": "Search tools", oninput: e => {
+      const term = e.target.value.trim().toLowerCase();
+      for (const item of e.target.parentElement.querySelectorAll(".tool")) item.hidden = !item.textContent.toLowerCase().includes(term);
+    } }),
     h("h3", {}, "Kits"),
     h(
       "div",
@@ -506,20 +511,20 @@ function stepTools() {
         ),
       ),
     ),
-    h("h3", {}, "MCP servers on this computer"),
+    h("h3", {}, "MCP servers"),
     options === null
       ? h("p", { class: "muted" }, "Looking…")
       : options.mcp.length
         ? h("div", { class: "tools" }, options.mcp.map((m) => check(w.mcp.has(m.name), toggle(w.mcp, m.name), m.name, `${m.summary} · ${m.source}`)))
         : h("p", { class: "muted" }, "None found in Claude Code (~/.claude.json) or Claude Desktop."),
-    h("h3", {}, "Skills on this computer"),
+    h("h3", {}, "Skills"),
     options === null
       ? h("p", { class: "muted" }, "Looking…")
       : options.skills.length
         ? h("div", { class: "tools" }, options.skills.map((s) => check(w.skills.has(s.name), toggle(w.skills, s.name), s.name, `${s.description || "(no description)"} · ${s.source}`)))
         : h("p", { class: "muted" }, "None found in ~/.claude/skills, ~/.codex/skills or ~/.agents/skills."),
     w.mcp.size || w.skills.size
-      ? h("p", { class: "muted" }, `These are copied into a Kit of its own (${w.displayName || "agent"}'s tools), so they work on Codex and OpenCode too.`)
+      ? h("p", { class: "muted" }, `Selected tools are saved with this worker. Gateway credentials stay on the hub.`)
       : null,
   );
 }

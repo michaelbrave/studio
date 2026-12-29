@@ -6,7 +6,7 @@
 // (see docs/stage0.md); the report says so via `verified: false`.
 
 import type { Loadout, McpServer } from "./load.ts";
-import type { Provider } from "./schema.ts";
+import type { ModelTier, Provider } from "./schema.ts";
 
 /** What already exists at a path in the target worktree. */
 export interface ExistingFile {
@@ -19,6 +19,7 @@ export interface CompileInput {
   provider: Provider;
   staff?: { name: string; soulOverride?: string };
   memoryBrief?: string;
+  userTools?: { servers: string[]; skills: string[] };
   /** Upper bound on the memory brief injected into instructions. */
   memoryBudgetChars?: number;
   existing: (path: string) => ExistingFile | undefined;
@@ -50,6 +51,7 @@ export interface CompileResult {
   runtimeMode: T3RuntimeMode;
   model?: string;
   effort?: string;
+  tier?: ModelTier;
   report: FeatureReport[];
   /** False when any feature is unsupported: launching would not enforce what the loadout declares. */
   launchable: boolean;
@@ -69,6 +71,8 @@ const RUNTIME_MODE: Record<Loadout["permissions"]["preset"], T3RuntimeMode> = {
 export function compileLoadout(input: CompileInput): CompileResult {
   const { loadout, provider } = input;
   const role = loadout.role.manifest;
+  const inherited = input.userTools?.servers.filter(name => !Object.hasOwn(loadout.mcpServers, name)) ?? [];
+  const globalSkills = input.userTools?.skills ?? [];
   const files: FileWrite[] = [];
   const report: FeatureReport[] = [];
   const note = (feature: Feature, status: FeatureStatus, reason?: string) =>
@@ -93,6 +97,10 @@ export function compileLoadout(input: CompileInput): CompileResult {
     note("memory", "supported");
   }
 
+  const required = loadout.kits.flatMap(k => k.manifest.gateway ?? []);
+  if (required.length && !loadout.mcpServers["studio-gw"]) {
+    note("mcp", "unsupported", "Studio gateway required for " + required.join(", "));
+  }
   const instructions = renderInstructions(loadout, input.staff, brief);
 
   if (provider === "claude") {
@@ -116,8 +124,10 @@ export function compileLoadout(input: CompileInput): CompileResult {
 
     const { allow, deny } = loadout.permissions;
     const readOnlyDeny = loadout.permissions.preset === "read-only" ? ["Edit", "Write", "NotebookEdit"] : [];
+    const skillNames = globalSkills.map(path => path.split(/[\\/]/).at(-2)!).filter(n => !loadout.skills.has(n));
     const settings = {
-      permissions: { allow, deny: [...deny, ...readOnlyDeny] },
+      permissions: { allow, deny: [...deny, ...readOnlyDeny, ...inherited.map(n => "mcp__" + n),
+        ...skillNames.flatMap(n => ["Skill(" + n + ")", "Skill(" + n + " *)"])] },
       ...(mcpOk && serverNames.length > 0 ? { enabledMcpjsonServers: serverNames } : {}),
     };
     const settingsOk = write(".claude/settings.local.json", JSON.stringify(settings, null, 2) + "\n", (orig) => {
@@ -147,6 +157,8 @@ export function compileLoadout(input: CompileInput): CompileResult {
     else note("permissions", "degraded", ".claude/settings.local.json is tracked; allow rules not applied (more prompts)");
   } else if (provider === "opencode") {
     compileOpenCode(loadout, instructions, input, write, note);
+  } else if (provider === "commandcode" || provider === "commandcode-api") {
+    compileCommandCode(loadout, instructions, write, note);
   } else {
     // Codex reads AGENTS.override.md in place of AGENTS.md, so compose the project's file into it.
     const agents = input.existing("AGENTS.md");
@@ -156,12 +168,15 @@ export function compileLoadout(input: CompileInput): CompileResult {
 
     planSkills(loadout, [".agents/skills"], write, note);
 
-    if (Object.keys(loadout.mcpServers).length > 0) {
+    if (Object.keys(loadout.mcpServers).length || inherited.length || globalSkills.length) {
       // Codex only reads project .codex/config.toml in trusted projects; Stage 0 must confirm T3's sessions qualify.
       if (input.existing(".codex/config.toml")) {
         note("mcp", "unsupported", ".codex/config.toml already exists; needs a session-injection seam (Plan B)");
       } else {
-        write(".codex/config.toml", renderCodexMcp(loadout.mcpServers));
+        const lines = [renderCodexMcp(loadout.mcpServers)];
+        for (const name of inherited) lines.push("[mcp_servers." + JSON.stringify(name) + "]", "enabled = false");
+        for (const file of globalSkills) lines.push("[[skills.config]]", "path = " + JSON.stringify(file), "enabled = false");
+        write(".codex/config.toml", lines.join("\n") + "\n");
         note("mcp", "supported");
       }
     } else {
@@ -212,6 +227,7 @@ export function compileLoadout(input: CompileInput): CompileResult {
     // A Role's default model names a model of its preferred runtime; on a fallback, T3 picks.
     ...(role.model.default && provider === role.runtime.preferred ? { model: role.model.default } : {}),
     ...(role.model.effort ? { effort: role.model.effort } : {}),
+    ...(role.model.tier ? { tier: role.model.tier } : {}),
     report,
     launchable: report.every((r) => r.status !== "unsupported"),
     // Overlaid files were untracked already, so excluding them changes nothing for the project.
@@ -286,6 +302,62 @@ function compileOpenCode(
   }
 }
 
+/**
+ * Command Code loads `.commandcode/AGENTS.md` alongside the project's own `AGENTS.md`,
+ * scans `.commandcode/skills/`, loads `.mcp.json`, and layers `.commandcode/settings.local.json`
+ * for project-local allow/deny permissions—so nothing tracked by the project needs editing.
+ */
+function compileCommandCode(
+  loadout: Loadout,
+  instructions: string,
+  write: (path: string, content: string, merge?: (original: string) => string) => boolean,
+  note: (feature: Feature, status: FeatureStatus, reason?: string) => void,
+) {
+  if (write(".commandcode/AGENTS.md", instructions)) note("instructions", "supported");
+  else note("instructions", "unsupported", ".commandcode/AGENTS.md is tracked by the project");
+
+  planSkills(loadout, [".commandcode/skills"], write, note);
+
+  const serverNames = Object.keys(loadout.mcpServers);
+  if (serverNames.length > 0) {
+    const mcpOk = write(".mcp.json", JSON.stringify({ mcpServers: loadout.mcpServers }, null, 2) + "\n", (orig) =>
+      JSON.stringify({ mcpServers: { ...parseJson(orig).mcpServers, ...loadout.mcpServers } }, null, 2) + "\n",
+    );
+    if (mcpOk) note("mcp", "supported");
+    else note("mcp", "unsupported", ".mcp.json is tracked; needs a session-injection seam (Plan B)");
+  } else {
+    note("mcp", "supported");
+  }
+
+  const { allow, deny } = loadout.permissions;
+  const readOnlyDeny = loadout.permissions.preset === "read-only" ? ["Edit", "Write", "NotebookEdit"] : [];
+  const settings = {
+    permissions: { allow, deny: [...deny, ...readOnlyDeny] },
+  };
+  const settingsOk = write(".commandcode/settings.local.json", JSON.stringify(settings, null, 2) + "\n", (orig) => {
+    const o = parseJson(orig);
+    const perms = (o.permissions ?? {}) as { allow?: string[]; deny?: string[] };
+    return (
+      JSON.stringify(
+        {
+          ...o,
+          permissions: {
+            ...perms,
+            allow: [...(perms.allow ?? []), ...settings.permissions.allow],
+            deny: [...(perms.deny ?? []), ...settings.permissions.deny],
+          },
+        },
+        null,
+        2,
+      ) + "\n"
+    );
+  });
+  if (settingsOk) note("permissions", "supported");
+  else if (settings.permissions.deny.length > 0)
+    note("permissions", "unsupported", ".commandcode/settings.local.json is tracked; deny rules cannot be enforced");
+  else note("permissions", "degraded", ".commandcode/settings.local.json is tracked; allow rules not applied (more prompts)");
+}
+
 function planSkills(
   loadout: Loadout,
   roots: string[],
@@ -301,7 +373,7 @@ function planSkills(
     }
   }
   if (blocked.length === 0) note("skills", "supported");
-  else note("skills", "degraded", `project already tracks: ${blocked.join(", ")}`);
+  else note("skills", "unsupported", `project already tracks: ${blocked.join(", ")}`);
 }
 
 function renderInstructions(loadout: Loadout, staff: CompileInput["staff"], brief: string): string {
@@ -320,6 +392,9 @@ function renderInstructions(loadout: Loadout, staff: CompileInput["staff"], brie
   const soul = staff?.soulOverride ?? role.soul;
   if (soul.trim()) sections.push("", "## Personality", "", soul.trim());
   if (role.rules.trim()) sections.push("", "## Rules", "", role.rules.trim());
+  if (loadout.mcpServers["studio-gw"]) {
+    sections.push("", "Use kit_tools_list for this task's granted tools, kit_tool_help for schemas and kit_tool_call to invoke them. Report missing access instead of substituting another server.");
+  }
   if (loadout.kits.length > 0) {
     sections.push("", "## Your equipped Kits");
     for (const kit of loadout.kits) {

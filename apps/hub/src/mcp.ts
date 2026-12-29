@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { PROVIDERS } from "@studio/kits";
 import { INSTANCE, type Hub } from "./hub.ts";
 
 const LABEL: Record<string, string> = {
@@ -76,6 +77,10 @@ export function studioMcpServer(hub: Hub, scope: McpScope = "hermes"): McpServer
       const agents = s.scene.agents;
       if (!agents.length) lines.push("No agents at work right now.");
       for (const a of agents) {
+        if (a.attemptId.startsWith("watch-")) {
+          lines.push("- Observed in " + a.roleTitle + " · " + a.status + " (open in Studio)");
+          continue;
+        }
         const doing = a.doing ? `, latest: ${a.doing}` : "";
         lines.push(`- ${a.roleTitle} on "${a.jobTitle}" @ ${a.floor}: ${a.status}${doing} [attempt ${a.attemptId}]`);
       }
@@ -168,27 +173,49 @@ function registerDeskTools(server: McpServer, hub: Hub) {
     "studio_catalog",
     {
       description:
-        "Everything Studio can offer, as JSON: computers (with the harnesses and models each one's T3 has signed in), projects (id as \"<computer>/<projectId>\"), hired staff and whether they are busy, roles (job templates), kits (tool bundles), souls (personalities), and MCP servers and skills already set up on this computer. Call this before proposing a hire or a job.",
+        "What Studio can offer, as JSON: computers, projects, staff, roles, kits, souls, and local tools. Pass `sections` (e.g. ['projects','staff']) and/or `department` to keep responses small and save tokens.",
+      inputSchema: {
+        sections: z.array(z.enum(["computers", "projects", "staff", "roles", "kits", "souls", "tools"])).optional(),
+        department: z.string().optional(),
+      },
       annotations: { readOnlyHint: true },
     },
-    async () => {
+    async ({ sections, department }) => {
+      const want = new Set(sections?.length ? sections : ["computers", "projects", "staff", "roles", "kits", "souls", "tools"]);
       const s = await hub.state();
-      const options = await hub.hireOptions();
-      const busy = hub.busyStaff();
-      return json({
-        computers: s.workers.map((w) => ({
+      const options = want.has("souls") || want.has("tools") ? await hub.hireOptions() : null;
+      const busy = want.has("staff") ? hub.busyStaff() : null;
+      const deptMatch = (d?: string | null) => !department || (d ?? "").toLowerCase() === department.toLowerCase();
+      const out: Record<string, unknown> = {};
+      if (want.has("computers")) {
+        out.computers = s.workers.map((w) => ({
           name: w.name,
           online: w.online,
           thisComputer: w.local,
           harnesses: w.providers.map((p) => ({ harness: Object.entries(INSTANCE).find(([, id]) => id === p.id)?.[0] ?? p.id, models: p.models })),
-        })),
-        projects: s.workers.flatMap((w) => w.projects.filter((p) => !p.desk).map((p) => ({ id: `${w.name}/${p.id}`, title: p.title, folder: p.workspaceRoot }))),
-        staff: s.staff.map((m) => ({ ...m, busy: busy.has(m.name) })),
-        roles: s.roles.filter((r) => !NOT_ASSIGNABLE.has(r.name)).map((r) => ({ name: r.name, title: r.title, department: r.department, description: r.description, harness: r.preferred, model: r.model, kits: r.kits })),
-        kits: s.kits.map((k) => ({ name: k.name, title: k.title, description: k.description, skills: k.skills, mcp: k.mcp })),
-        souls: options.souls.map((x) => ({ id: x.id, label: x.label, preview: x.text.slice(0, 200) })),
-        onThisComputer: { mcpServers: options.mcp, skills: options.skills },
-      });
+        }));
+      }
+      if (want.has("projects")) {
+        out.projects = s.workers.flatMap((w) => w.projects.filter((p) => !p.desk).map((p) => ({ id: `${w.name}/${p.id}`, title: p.title, folder: p.workspaceRoot })));
+      }
+      if (want.has("staff")) {
+        out.staff = s.staff.map((m) => ({ ...m, busy: busy!.has(m.name) }));
+      }
+      if (want.has("roles")) {
+        out.roles = s.roles
+          .filter((r) => !NOT_ASSIGNABLE.has(r.name) && deptMatch(r.department))
+          .map((r) => ({ name: r.name, title: r.title, department: r.department, description: r.description, harness: r.preferred, model: r.model, kits: r.kits }));
+      }
+      if (want.has("kits")) {
+        out.kits = s.kits.map((k) => ({ name: k.name, title: k.title, description: k.description, skills: k.skills, mcp: k.mcp }));
+      }
+      if (want.has("souls")) {
+        out.souls = options!.souls.map((x) => ({ id: x.id, label: x.label, preview: x.text.slice(0, 200) }));
+      }
+      if (want.has("tools")) {
+        out.onThisComputer = { mcpServers: options!.mcp, skills: options!.skills };
+      }
+      return json(out);
     },
   );
 
@@ -205,7 +232,7 @@ function registerDeskTools(server: McpServer, hub: Hub) {
         title: z.string().optional().describe("from=scratch: job title"),
         description: z.string().optional(),
         duties: z.string().optional().describe("from=scratch: duties and hard rules"),
-        harness: z.enum(["claude", "codex", "opencode"]),
+        harness: z.enum(PROVIDERS),
         model: z.string().optional().describe("A model the computer reports for that harness; omit for the default"),
         soul: z.string().describe('"role", "none", or the personality text'),
         kits: z.array(z.string()).optional(),
@@ -238,7 +265,7 @@ function registerDeskTools(server: McpServer, hub: Hub) {
         runtime: i.harness,
         model: i.model ?? null,
         soul: i.soul === "role" ? { kind: "role" } : i.soul === "none" ? { kind: "none" } : { kind: "text", text: i.soul },
-        kits: i.kits ?? [],
+        kits: i.kits,
         mcp: i.mcp ?? [],
         skills: i.skills ?? [],
       });
@@ -286,14 +313,17 @@ function registerDeskTools(server: McpServer, hub: Hub) {
     "studio_start_job",
     {
       description:
-        "Give someone a job. project is \"<computer>/<projectId>\" from studio_catalog. Either staff (a hired staff id; preferred) or role (+ optional harness). With only a role, a free staff member in that role gets the job; a one-off agent is brought in only if none is free (or oneOff=true). The brief says what to do and how we'll know it's done. The job gets a card on the Board (or pass card to work on an existing one). A Code Critic cross-checks the result unless review=false.",
+        "Give someone a job. project is \"<computer>/<projectId>\" from studio_catalog. Either staff (preferred) or role (+ optional harness). Optional kits and mcps (from the Hub MCP registry) attach per-task without installing into the harness. Cross-checks are off by default; pass review=true only for code changes needing a second opinion.",
       inputSchema: {
         project: z.string(),
         title: z.string(),
         brief: z.string(),
         staff: z.string().optional(),
         role: z.string().optional(),
-        harness: z.enum(["claude", "codex", "opencode"]).optional(),
+        kits: z.array(z.string()).optional(),
+        mcps: z.array(z.string()).optional().describe("Task-scoped MCP server names from Hub mcps.yaml"),
+        harness: z.enum(PROVIDERS).optional(),
+        model: z.string().optional().describe("Optional model override for this job"),
         review: z.boolean().optional(),
         card: z.string().optional().describe("A card id from studio_board this job works on"),
         oneOff: z.boolean().optional().describe("Bring in a one-off agent for the role even if a staff member is free"),
@@ -311,8 +341,11 @@ function registerDeskTools(server: McpServer, hub: Hub) {
         brief: i.brief,
         ...(staff ? { staff } : {}),
         ...(i.role ? { role: i.role } : {}),
+        ...(i.kits ? { kits: i.kits } : {}),
+        ...(i.mcps ? { mcps: i.mcps } : {}),
         ...(i.harness ? { provider: i.harness } : {}),
-        ...(i.review === false ? { autoReview: false } : {}),
+        ...(i.model ? { model: i.model } : {}),
+        ...(i.review !== undefined ? { autoReview: i.review } : {}),
         ...(i.card ? { card: i.card } : {}),
         by: "the Studio Manager",
       });
@@ -428,6 +461,42 @@ function registerDeskTools(server: McpServer, hub: Hub) {
     async ({ attemptId, note }) => {
       await hub.restart(attemptId, note);
       return text(`Restarted attempt ${attemptId}; it is back at work.`);
+    },
+  );
+
+  server.registerTool(
+    "studio_continue",
+    {
+      description:
+        "Send a follow-up or fix into an existing thread (including completed attempts) to reuse its warm prompt cache. Optionally hot-swap task MCP servers without restarting the thread.",
+      inputSchema: {
+        attemptId: z.string(),
+        message: z.string(),
+        mcps: z.array(z.string()).optional().describe("Optional updated MCP server names to grant via the Hub MCP Gateway"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ attemptId, message, mcps }) => {
+      await hub.continueAttempt(attemptId, message, mcps ? { mcps } : {});
+      return text(`Continued attempt ${attemptId} in its existing thread${mcps ? ` with MCPs [${mcps.join(", ")}]` : ""}.`);
+    },
+  );
+
+  server.registerTool(
+    "studio_grant_mcps",
+    {
+      description:
+        "Hot-swap which Hub MCP Registry servers a running or idle Attempt can access via the Hub MCP Gateway, without restarting its thread or busting prompt cache.",
+      inputSchema: {
+        attemptId: z.string(),
+        mcps: z.array(z.string()),
+        denyTools: z.array(z.string()).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ attemptId, mcps, denyTools }) => {
+      const grant = await hub.grantMcps(attemptId, mcps, denyTools ? { denyTools } : {});
+      return text(`Updated MCP grants for ${attemptId}: [${grant.mcps.join(", ")}].`);
     },
   );
 

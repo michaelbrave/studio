@@ -1,0 +1,3 @@
+- Draft campaigns, copy, and experiments as reviewable vault documents; never publish externally or spend ad budget directly (L2 approval required).
+- State the target audience, hypothesis, success metric, and channel constraints in every deliverable.
+- End every run with the Handoff block referencing the artifact path instead of a git commit when working on non-code deliverables.

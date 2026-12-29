@@ -20,6 +20,7 @@ export type Bubble = "dots" | "exclamation" | "question" | "sleep" | "star" | "c
 
 export interface SceneInput {
   now: number;
+  observed?: Array<{ id: string; worker: string; title: string; projectName: string; source: string; provider: string; model: string; state: string; status: string; stale: boolean }>;
   workers: Array<{ name: string; online: boolean; error: string | null; local: boolean }>;
   roles: Array<{ name: string; title: string; department: string }>;
   kits: Array<{ name: string; title: string; widget: string }>;
@@ -42,6 +43,7 @@ export interface SceneInput {
       created_at: number;
       last_observed_at: number | null;
       /** The hired staff member doing it, if any. */
+      kit_delivery?: string | null;
       staff?: string | null;
       /** When you opened the finished attempt in Studio; looking at it lets the agent move on. */
       seen_at?: number | null;
@@ -57,6 +59,7 @@ export interface SceneInput {
 export interface Agent {
   /** The Attempt this agent is working on; for an idle staff member, "staff:<name>". */
   attemptId: string;
+  canRestart?: boolean;
   /** The hired staff member this is, and its name; null for an agent hired for one job. */
   staff: string | null;
   name: string | null;
@@ -254,6 +257,7 @@ export function buildScene(input: SceneInput, previousSeats: Record<string, numb
 
         return {
           attemptId: a.id,
+          canRestart: a.state === "failed" && a.kit_delivery !== "Setup failed",
           staff: a.staff ?? null,
           name: member?.displayName ?? a.staff ?? null,
           jobId: job.id,
@@ -275,6 +279,15 @@ export function buildScene(input: SceneInput, previousSeats: Record<string, numb
         };
       },
     });
+  }
+  for (const s of input.observed ?? []) {
+    const pose = s.stale ? "offline" : s.status === "idle" ? "idle" : s.state === "stopped" ? "break" : poseFor(s.state, true);
+    occupants.push({ key: s.id, floor: s.worker, visiting: null, make: desk => ({
+      attemptId: s.id, jobId: "", staff: null, name: s.title, jobTitle: s.title, floor: s.worker, desk,
+      visiting: null, role: "observer", roleTitle: s.projectName, department: s.source,
+      harness: { provider: s.provider, vendor: s.source, label: s.provider, color: "#368c92" },
+      model: s.model, kits: [], pose, bubble: bubbleFor(pose), status: s.stale ? "sync delayed" : STATUS[pose], doing: null, look: hash(s.id),
+    }) });
   }
   for (const m of input.staff ?? []) {
     const key = `staff:${m.name}`;
@@ -327,10 +340,11 @@ export function buildScene(input: SceneInput, previousSeats: Record<string, numb
       const used = taken.get(o.floor) ?? new Set<number>();
       const prev = previousSeats[o.key];
       desk = prev !== undefined && !used.has(prev) ? prev : [...Array(DESKS_PER_FLOOR).keys()].find((d) => !used.has(d)) ?? null;
-      if (desk === null) continue; // a full floor: the extra agent waits off screen
-      used.add(desk);
-      taken.set(o.floor, used);
-      seats[o.key] = desk;
+      if (desk !== null) {
+        used.add(desk);
+        taken.set(o.floor, used);
+        seats[o.key] = desk;
+      }
     }
     agents.push(o.make(desk));
   }

@@ -15,6 +15,8 @@ export interface LaunchSetup {
   /** T3 provider instance, e.g. "claudeAgent" or "codex". */
   instanceId?: string;
   model?: string;
+  /** Reasoning/thinking effort forwarded to T3 modelSelection.options. */
+  effort?: string;
   runtimeMode?: "approval-required" | "auto-accept-edits" | "full-access";
   /** What the Attempt's fresh worktree starts from; the worker's default when omitted. */
   baseRef?: string;
@@ -34,7 +36,7 @@ export interface LaunchRequest extends LaunchSetup {
 
 /** What the hub needs from a worker. The T3 implementation lives in t3Worker.ts. */
 export interface WorkerPort {
-  launch(req: LaunchRequest): Promise<{ threadId: string }>;
+  launch(req: LaunchRequest): Promise<{ threadId: string; setupError?: string }>;
   /** Threads whose title contains the marker. Throws if the worker cannot be reached. */
   findByMarker(project: string, marker: string): Promise<Array<{ threadId: string }>>;
   observe(threadId: string): Promise<{ state: ExecutionState; seq: number }>;
@@ -78,13 +80,15 @@ export class Dispatcher {
     reviewsAttempt?: string;
     targetJob?: string;
     autoReview?: boolean;
+    department?: string;
+    deliverableType?: string;
   }): string {
     const id = `job_${randomUUID()}`;
     const kind = job.kind ?? (job.reviewsAttempt ? "review" : "work");
     this.db
       .prepare(
-        `INSERT INTO jobs (id, project, title, brief, kind, reviews_attempt, target_job, auto_review, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO jobs (id, project, title, brief, kind, reviews_attempt, target_job, auto_review, department, deliverable_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -94,7 +98,9 @@ export class Dispatcher {
         kind,
         job.reviewsAttempt ?? null,
         job.targetJob ?? null,
-        kind === "work" && job.autoReview !== false ? 1 : 0,
+        kind === "work" && job.autoReview === true ? 1 : 0,
+        job.department ?? "general",
+        job.deliverableType ?? "git_branch",
         this.now(),
       );
     return id;
@@ -156,14 +162,17 @@ export class Dispatcher {
 
     this.inFlight.add(id);
     try {
-      const { threadId } = await this.worker(a).launch({
+      const { threadId, setupError } = await this.worker(a).launch({
         ...setup,
         title: `${a.marker} ${job.title}`,
         message: job.brief,
         project: job.project,
         requestKey: `${a.id}-${a.launch_attempts + 1}`,
       });
-      this.bindThread(id, threadId, "launch confirmed");
+      if (setupError) {
+        this.db.prepare("UPDATE attempts SET thread_id = ?, kit_delivery = 'Setup failed' WHERE id = ?").run(threadId, id);
+        this.transition(this.get(id), "failed", setupError);
+      } else this.bindThread(id, threadId, "launch confirmed");
     } catch (e) {
       // The worker may or may not have started the thread. Only reconciliation can tell.
       this.transition(this.get(id), "status_unknown", `launch response lost: ${(e as Error).message}`);

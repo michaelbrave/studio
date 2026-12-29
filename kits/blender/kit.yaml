@@ -1,0 +1,7 @@
+name: blender
+version: "1.0"
+title: Blender modeling
+description: Model and inspect 3D assets in the connected Blender scene.
+skills: [blender-modeling]
+gateway: [blender]
+game: { widget: toolbox }

@@ -366,3 +366,45 @@ button.mini { padding: 0.1rem 0.5rem; font-size: 0.75rem; border-radius: 6px; fl
 .o3-pop-actions .o3-link { margin: 0 !important; text-decoration: none; }
 .staff-line > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .staff-line > strong { flex: none; }
+
+/* ---------------------------------------------------------------- role model routing */
+.routing-box { margin-bottom: 1rem; }
+.routing-box > summary { cursor: pointer; display: flex; align-items: center; gap: 0.5rem; list-style: none; }
+.routing-box > summary::-webkit-details-marker { display: none; }
+.routing-box > summary::after { content: "▸"; color: var(--muted); margin-left: auto; }
+.routing-box[open] > summary::after { content: "▾"; }
+.routing-table { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.6rem; }
+.routing-row { display: grid; grid-template-columns: minmax(150px, 1.2fr) minmax(130px, 1fr) minmax(170px, 1.4fr) 90px auto; gap: 0.4rem; align-items: center; }
+.routing-role { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.routing-actions { display: flex; gap: 0.3rem; }
+@media (max-width: 900px) {
+  .routing-row { grid-template-columns: 1fr 1fr; }
+}
+
+#delivery { line-height: 1.6; margin: .6rem 0; overflow-wrap: anywhere; }
+#follow-up textarea { min-height: 70px; resize: vertical; }
+#follow-up { margin-bottom: .8rem; }
+#projects button[aria-pressed=true] { color: var(--ok); }
+.stale .o3-live::before { background: #e8874a; }
+.stale #view-office canvas { filter: grayscale(.85); }
+.staff-item:focus-visible { outline: 2px solid #7da6ef; }
+@media (max-width: 900px) {
+  #detail, #staff-panel { position: fixed; inset: 0 0 0 auto; z-index: 60; width: min(100%,440px); max-height: 100dvh; background: #191d26; }
+}
+
+.o3-stage { container-type: inline-size; }
+.o3-live.old::before { background: #e8874a; }
+aside { padding-bottom: 5rem; }
+@container (max-width: 1200px) {
+  .o3-hint { display: none; }
+}
+@container (max-width: 900px) {
+  .o3-title strong, .o3-logo, .o3-floor-tag, .o3-activity { display: none; }
+  .o3-top { flex-wrap: wrap; }
+  .o3-counters { gap: 3px; flex-wrap: wrap; padding: 5px; }
+  .o3-bl { width: min(270px, 70%); max-height: 25%; }
+  .o3-zoom { top: 96px; }
+}
+@container (max-width: 600px) {
+  .o3-modes { display: none; }
+}

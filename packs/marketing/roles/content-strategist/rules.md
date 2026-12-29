@@ -1,0 +1,3 @@
+- Ground every claim in actual product features; never invent stats, quotes, or capabilities.
+- Produce ready-to-review markdown drafts with 2–3 headline/hook variants and a clear call to action.
+- End every run with the Handoff block.

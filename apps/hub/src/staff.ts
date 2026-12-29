@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PROVIDERS, type McpServer, type Provider } from "@studio/kits";
 import { parse as parseYaml, stringify as toYaml } from "yaml";
+import { loadMcpRegistry, sanitizeSecrets } from "./mcpRegistry.ts";
 
 export interface StaffMember {
   /** Kebab-case id; also its folder name. */
@@ -236,12 +237,23 @@ export class Staff {
   /** Plan a Kit holding the MCP servers and skills picked from this computer. */
   private async toolsKit(name: string, displayName: string, mcp: string[], skills: string[]) {
     if (!mcp.length && !skills.length) return null;
-    const found = await discoverTools(this.userHome);
+    const home = dirname(this.dir);
+    const found = await discoverTools(this.userHome, home);
+    const gateway = mcp.filter(m => m.startsWith("studio/")).map(m => m.slice(7));
+    if (gateway.length) {
+      const registry = await loadMcpRegistry(home);
+      for (const server of gateway) if (!Object.hasOwn(registry, server)) throw new Error("Unknown Studio MCP: " + server);
+    }
+    mcp = mcp.filter(m => !m.startsWith("studio/"));
     const servers: Record<string, McpServer> = {};
     for (const m of mcp) {
       const s = found.mcp.find((x) => x.name === m);
       if (!s) throw new Error(`MCP server ${m} was not found on this computer`);
-      servers[m] = s.config;
+      // Never copy plaintext tokens/keys into staff kits on disk; substitute ${ENV_VAR} placeholders.
+      servers[m] =
+        s.config.type === "http"
+          ? { ...s.config, ...(s.config.headers ? { headers: sanitizeSecrets(s.config.headers) } : {}) }
+          : { ...s.config, ...(s.config.env ? { env: sanitizeSecrets(s.config.env) } : {}) };
     }
     const picked = skills.map((k) => {
       const s = found.skills.find((x) => x.name === k);
@@ -262,10 +274,11 @@ export class Staff {
             name: kitName,
             version: "1",
             title: `${displayName}'s tools`,
-            description: [mcp.length ? `MCP: ${mcp.join(", ")}` : "", picked.length ? `Skills: ${picked.map((s) => s.name).join(", ")}` : ""]
+            description: [gateway.length ? "Studio MCP · " + gateway.join(", ") : "", mcp.length ? `MCP: ${mcp.join(", ")}` : "", picked.length ? `Skills: ${picked.map((s) => s.name).join(", ")}` : ""]
               .filter(Boolean)
               .join(". "),
             skills: picked.map((s) => s.name),
+            ...(gateway.length ? { gateway } : {}),
             ...(mcp.length ? { mcp: "mcp.json" } : {}),
             game: { widget: "toolbox" },
           }),
@@ -318,7 +331,7 @@ export interface FoundSkill {
 }
 
 /** MCP servers and skills already set up for the agent CLIs on this computer. */
-export async function discoverTools(home = homedir()): Promise<{ mcp: FoundMcp[]; skills: FoundSkill[] }> {
+export async function discoverTools(home = homedir(), studioHome?: string | null): Promise<{ mcp: FoundMcp[]; skills: FoundSkill[] }> {
   const mcp: FoundMcp[] = [];
   const add = (name: string, cfg: unknown, source: string) => {
     if (mcp.some((m) => m.name === name) || typeof cfg !== "object" || cfg === null) return;
@@ -347,6 +360,7 @@ export async function discoverTools(home = homedir()): Promise<{ mcp: FoundMcp[]
 
   const skills: FoundSkill[] = [];
   for (const [root, source] of [
+    ...(studioHome ? [[join(studioHome, "skills"), "Studio library"] as const] : []),
     [join(home, ".claude/skills"), "Claude Code"],
     [join(home, ".codex/skills"), "Codex"],
     [join(home, ".agents/skills"), "Agents"],
@@ -380,6 +394,28 @@ export async function discoverAgents(home = homedir()): Promise<Array<{ name: st
     }
   }
   return out;
+}
+
+/** Disable user-level additions only in Studio's local worker worktrees. */
+export async function userTools(provider: Provider, home = homedir(), codexHome = process.env.CODEX_HOME || join(home, ".codex")) {
+  const read = async (file: string) => readFile(file, "utf8").catch(e => {
+    if (e.code === "ENOENT") return "";
+    throw e;
+  });
+  if (provider === "codex") {
+    const toml = await read(join(codexHome, "config.toml"));
+    // shortcut: standard MCP tables only, use a TOML parser if inline server maps become common.
+    const headers = toml.matchAll(/^[ \t]*\[\s*mcp_servers\s*\.\s*(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*\]/gm);
+    const servers = [...headers].map(m => (m[1] ?? m[2] ?? m[3])!);
+    const skills = [...await findFiles(join(codexHome, "skills"), "SKILL.md", 4),
+      ...await findFiles(join(home, ".agents/skills"), "SKILL.md", 4)];
+    return { servers, skills };
+  }
+  if (provider === "claude") {
+    const config = JSON.parse(await read(join(home, ".claude.json")) || "{}");
+    return { servers: Object.keys(config.mcpServers ?? {}), skills: await findFiles(join(home, ".claude/skills"), "SKILL.md", 4) };
+  }
+  return { servers: [], skills: [] };
 }
 
 async function findFiles(root: string, fileName: string, depth: number): Promise<string[]> {

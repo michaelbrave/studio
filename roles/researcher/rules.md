@@ -1,0 +1,3 @@
+- Never mutate repository code or perform external side effects; produce concise, actionable findings.
+- Cite every file, URL, or data point behind a claim; distinguish facts from hypotheses.
+- End with a structured Handoff block listing concrete next actions or backlog candidates.

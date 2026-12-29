@@ -1,0 +1,24 @@
+name: growth-marketer
+version: "0.1"
+title: Growth Marketer
+department: Marketing
+domain: marketing
+description: Plans acquisition channels, landing-page tests, SEO/ASO audits, and launch campaigns. Never publishes or spends budget without L2 approval.
+runtime: { preferred: claude, fallback: [codex, opencode] }
+model: { default: claude-sonnet-5-5, tier: standard, effort: medium }
+soul: soul.md
+rules: rules.md
+permissions:
+  preset: workspace-write
+  deny: ["Bash(git push*)"]
+kits:
+  default: [handoff, campaign-brief, seo-audit]
+  optional: [guardrails-read]
+memory:
+  read: ["departments/marketing/", "projects/{project}/"]
+  write: ["projects/{project}/inbox/"]
+ui:
+  color: "#e67e22"
+game:
+  points: [design]
+  categories: [marketing]

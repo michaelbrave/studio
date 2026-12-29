@@ -1,11 +1,35 @@
 // WorkerPort backed by a stock T3 server's MCP tools.
 
+import { randomUUID } from "node:crypto";
 import { T3Worker } from "@studio/t3-bridge";
 import type { ExecutionState } from "./db.ts";
 import type { WorkerPort } from "./dispatch.ts";
 
+const steering = new WeakMap<T3Worker, Promise<boolean>>();
+export function supportsSteering(worker: T3Worker) {
+  if (!steering.has(worker)) {
+    const supported = worker.listTools?.().then(tools => {
+      const mode = tools.find(t => t.name === "t3_thread_send")?.inputSchema.properties?.mode as { enum?: string[] } | undefined;
+      return mode?.enum?.includes("steer") ?? false;
+    }).catch(() => false);
+    steering.set(worker, supported ?? Promise.resolve(false));
+  }
+  return steering.get(worker)!;
+}
+
+export async function steer(worker: T3Worker, threadId: string, message: string) {
+  if (typeof message !== "string" || !message.trim() || message.length > 32000 || !await supportsSteering(worker))
+    throw new Error("Steering unavailable");
+  const { thread } = await worker.call<{ thread: ThreadSummary }>("t3_thread_read", { threadId, limit: 1, maxCharsPerItem: 1 });
+  if (thread.threadId !== threadId || thread.status !== "running" || thread.pendingRequestCount)
+    throw new Error("This turn is no longer running");
+  await worker.call("t3_thread_send", { threadId, message: message.trim(), mode: "steer", clientRequestId: randomUUID() });
+}
+
+const CAPACITY_ERROR_RE = /rate.?limit|usage.?limit|quota|429|capacity|limit reached|too many requests|plan limit/i;
+
 /** T3 thread status ("idle" or a V2 run status) → Studio execution state. */
-export function toExecutionState(status: string): ExecutionState {
+export function toExecutionState(status: string, errorMessage?: string | null): ExecutionState {
   switch (status) {
     case "preparing":
     case "queued":
@@ -18,7 +42,7 @@ export function toExecutionState(status: string): ExecutionState {
     case "completed":
       return "result_available"; // the run ended; acceptance is decided by review, not here
     case "failed":
-      return "failed";
+      return errorMessage && CAPACITY_ERROR_RE.test(errorMessage) ? "capacity_paused" : "failed";
     case "interrupted":
     case "cancelled":
     case "rolled_back":
@@ -36,6 +60,8 @@ interface ThreadSummary {
   updatedAt: string;
   worktreePath?: string | null;
   pendingRequestCount?: number;
+  error?: string | null;
+  lastError?: string | null;
 }
 
 /** T3 creates the worktree asynchronously after launch; wait until the thread is bound to it. */
@@ -132,13 +158,25 @@ export function t3WorkerPort(worker: T3Worker, opts: T3WorkerPortOptions = {}): 
           req.workspace === "root"
             ? { type: "root" }
             : { type: "worktree", baseRef: req.baseRef ?? opts.baseRef ?? "HEAD", startFromOrigin: false },
-        ...(req.instanceId && req.model ? { modelSelection: { instanceId: req.instanceId, model: req.model } } : {}),
+        ...(req.instanceId && req.model
+          ? {
+              modelSelection: {
+                instanceId: req.instanceId,
+                model: req.model,
+                ...(req.effort ? { options: { effort: req.effort } } : {}),
+              },
+            }
+          : {}),
         ...(req.runtimeMode ? { runtimeMode: req.runtimeMode } : {}),
         // With a prepare step the thread starts idle; the message follows once the Kit is in place.
         ...(req.prepare ? {} : { message: req.message }),
       });
       if (req.prepare) {
-        await req.prepare(await waitForWorktree(worker, launch.threadId));
+        try {
+          await req.prepare(await waitForWorktree(worker, launch.threadId));
+        } catch (e) {
+          return { threadId: launch.threadId, setupError: "Kit setup failed before first message: " + (e as Error).message };
+        }
         await worker.call("t3_thread_send", {
           threadId: launch.threadId,
           message: req.message,
@@ -161,7 +199,7 @@ export function t3WorkerPort(worker: T3Worker, opts: T3WorkerPortOptions = {}): 
     async observe(threadId) {
       const { thread } = await worker.call<{ thread: ThreadSummary }>("t3_thread_read", { threadId, limit: 1 });
       // T3 keeps a run "running" while it waits on an approval; the pending count says otherwise.
-      const state = thread.pendingRequestCount ? "awaiting_input" : toExecutionState(thread.status);
+      const state = thread.pendingRequestCount ? "awaiting_input" : toExecutionState(thread.status, thread.error ?? thread.lastError);
       // updatedAt only moves forward for a thread, so it orders observations.
       return { state, seq: Date.parse(thread.updatedAt) };
     },

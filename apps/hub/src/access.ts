@@ -11,12 +11,20 @@
 // - /mcp has its own bearer token (mcp.ts), so it's left to that check.
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { mkdir, chmod, readFile, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { join } from "node:path";
+import type { Provider } from "@studio/kits";
 
 const COOKIE = "studio_key";
 const LOCAL_NAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/** Per-role harness and model override saved in STUDIO_HOME/settings.json. */
+export interface RoleRoute {
+  provider?: Provider;
+  model?: string;
+  effort?: string;
+}
 
 /** Hub settings that `studio` writes (STUDIO_HOME/settings.json). Env vars win over these. */
 export interface HubSettings {
@@ -31,6 +39,8 @@ export interface HubSettings {
    *  A support machine runs only T3; `studio` there opens the main's dashboard. */
   main?: string;
   mainKey?: string;
+  /** Optional role → provider/model/effort overrides managed from Studio's UI. */
+  roleRouting?: Record<string, RoleRoute>;
 }
 
 export async function readSettings(home: string): Promise<HubSettings> {
@@ -39,6 +49,13 @@ export async function readSettings(home: string): Promise<HubSettings> {
   } catch {
     return {};
   }
+}
+
+export async function writeSettings(home: string, patch: Partial<HubSettings>): Promise<HubSettings> {
+  const next = { ...(await readSettings(home)), ...patch };
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n", "utf8");
+  return next;
 }
 
 /** The key other computers need; made once, owner-only. */
@@ -79,7 +96,7 @@ function cookieValue(header: string | undefined): string | undefined {
 }
 
 export function checkAccess(req: IncomingMessage, url: URL, key: string, allowedHosts: string[] = []): Access {
-  if (url.pathname === "/mcp") return { ok: true };
+  if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/gw/")) return { ok: true };
 
   const host = req.headers.host ?? "";
   const origin = req.headers.origin;

@@ -1,6 +1,10 @@
 # Studio
 
-**A harness of harnesses, shown as a game dev studio.**
+**Watch your bots work in a miniature office and step in when they need you.**
+
+Choose **Projects → Watch** for existing T3 threads, or **Hire an agent** to give a
+Studio worker its own tools. [Live office and specialist setup](docs/LIVE-OFFICE.md)
+explains the Blender Artist example, tool isolation and external status feeds.
 
 Studio runs real coding agents (Claude Code, Codex, OpenCode) on real projects across every
 computer in the house, and shows the work as a small office: one floor per machine, a little
@@ -134,6 +138,7 @@ Linux, macOS and Windows.
 | Command | |
 |---|---|
 | `studio` | start T3 + the hub and open Studio (`--no-browser` to skip the browser) |
+| `studio restart` | restart Studio in the background and wait for it to answer. This also restarts Studio-managed T3, so finish active turns first. |
 | `studio stop` | stop a Studio that `studio` started (in another terminal, or in the background) |
 | `studio lan` | the link for opening Studio from another computer; `lan on` / `lan off` / `lan new-key` |
 | `studio join <link>` | make this computer support for a main Studio; `studio leave` undoes it |

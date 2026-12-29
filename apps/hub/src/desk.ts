@@ -75,17 +75,24 @@ export class Desk {
     if (this.hub.launchesPaused) throw new Error("An update is scheduled; cancel it to start a new chat.");
     const message = input.message?.trim();
     if (!message) throw new Error("say something first");
-    const provider: Provider = input.provider ?? "claude";
     const atDesk = !input.where || input.where === "desk";
+    const managerRoute = atDesk ? this.hub.roleRouting[MANAGER] : undefined;
+    const provider: Provider = input.provider ?? managerRoute?.provider ?? "claude";
 
     let conn: WorkerConn;
     let project: string;
     let runtimeMode: string;
     let model = input.model || null;
+    let effort: string | undefined;
     if (atDesk) {
       conn = this.localWorker();
       const setup = await this.prepareDesk(provider);
       runtimeMode = setup.runtimeMode;
+      const routeApplies = Boolean(managerRoute && (!managerRoute.provider || managerRoute.provider === provider));
+      effort = (routeApplies ? managerRoute?.effort : undefined) ?? setup.effort;
+      if (!model && routeApplies && managerRoute?.model && conn.models[INSTANCE[provider]]?.includes(managerRoute.model)) {
+        model = managerRoute.model;
+      }
       // The role's default model, if this computer's T3 has it for the chosen harness.
       if (!model && setup.model && conn.models[INSTANCE[provider]]?.includes(setup.model)) model = setup.model;
       project = await this.deskProject(conn);
@@ -107,7 +114,7 @@ export class Desk {
       projectId: project,
       title,
       workspaceStrategy: { type: "root" },
-      ...(model ? { modelSelection: { instanceId: INSTANCE[provider], model } } : {}),
+      ...(model ? { modelSelection: { instanceId: INSTANCE[provider], model, ...(effort ? { options: { effort } } : {}) } } : {}),
       runtimeMode,
       message,
     });
@@ -123,6 +130,7 @@ export class Desk {
     if (!message?.trim()) throw new Error("say something first");
     const chat = this.get(id);
     await this.hub.t3(chat.worker).call("t3_thread_send", { threadId: chat.thread_id, message: message.trim(), clientRequestId: `${id}-${randomUUID()}` });
+    this.hub.db.prepare("UPDATE chats SET last_status = 'running', last_status_at = ? WHERE id = ?").run(Date.now(), id);
     return { ok: true };
   }
 
@@ -143,13 +151,27 @@ export class Desk {
     return { chat, status: waiting ? "waiting" : read.thread.status, items, requests, tokens, t3Url: this.hub.threadUrl(chat.worker, chat.thread_id) };
   }
 
-  async busy() {
-    const chats = this.hub.db.prepare("SELECT worker, thread_id FROM chats").all() as Array<{ worker: string; thread_id: string }>;
+  async busy(staleTerminalMs = 10 * 60_000) {
+    const TERMINAL = ["idle", "completed", "failed", "interrupted", "cancelled", "rolled_back"];
+    const cutoff = Date.now() - staleTerminalMs;
+    // Skip historical chats confirmed terminal for >10m so an offline secondary machine never deadlocks updates.
+    const chats = this.hub.db
+      .prepare(
+        `SELECT id, worker, thread_id FROM chats
+         WHERE last_status IS NULL
+            OR last_status NOT IN (${TERMINAL.map(() => "?").join(", ")})
+            OR last_status_at IS NULL
+            OR last_status_at >= ?`,
+      )
+      .all(...TERMINAL, cutoff) as Array<{ id: string; worker: string; thread_id: string }>;
     for (const chat of chats) {
       try {
         const { thread } = await this.hub.t3(chat.worker).call<{ thread: { status: string } }>("t3_thread_read", { threadId: chat.thread_id, limit: 1 });
-        if (!["idle", "completed", "failed", "interrupted", "cancelled", "rolled_back"].includes(thread.status)) return true;
-      } catch { return true; } // An unreachable chat may still be running.
+        this.hub.db.prepare("UPDATE chats SET last_status = ?, last_status_at = ? WHERE id = ?").run(thread.status, Date.now(), chat.id);
+        if (!TERMINAL.includes(thread.status)) return true;
+      } catch {
+        return true; // An unreachable active/recently-active chat may still be running.
+      }
     }
     return false;
   }
@@ -190,7 +212,7 @@ export class Desk {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, f.content);
     }
-    return { runtimeMode: result.runtimeMode, model: result.model };
+    return { runtimeMode: result.runtimeMode, model: result.model, effort: result.effort };
   }
 
   /** The T3 project for the desk folder, made the first time. */

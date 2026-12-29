@@ -54,7 +54,7 @@ export class Workflow {
    * What the studio already knows, for an agent's instructions: recent job notes for the project
    * and your rating feedback for the role. Only immutable notes are read; the compiler bounds size.
    */
-  async memoryBrief(worker: string, project: string, role: RoleManifest): Promise<string> {
+  async memoryBrief(worker: string, project: string, role: RoleManifest, department = "general"): Promise<string> {
     const dir = `${this.projectDir(worker, project)}/inbox`;
     const files = (await this.vault.list(dir)).slice(-MAX_NOTES_IN_BRIEF).reverse();
     const notes: string[] = [];
@@ -62,7 +62,12 @@ export class Workflow {
       const text = (await this.vault.read(`${dir}/${f}`)) ?? "";
       notes.push(text.split("\n").filter(Boolean).slice(0, 4).join("\n"));
     }
-    const feedback = ((await this.vault.read(`roles/${role.name}/feedback.md`)) ?? "")
+    // Scope feedback by department when set so game-studio and marketing learnings never cross-pollinate.
+    const feedbackPath =
+      department && department !== "general"
+        ? `departments/${slug(department)}/roles/${role.name}/feedback.md`
+        : `roles/${role.name}/feedback.md`;
+    const feedback = ((await this.vault.read(feedbackPath)) ?? "")
       .split("\n")
       .filter((l) => l.startsWith("- "))
       .slice(-MAX_FEEDBACK_LINES);
@@ -327,9 +332,9 @@ export class Workflow {
     const busy = this.hub.db
       .prepare(
         `SELECT 1 FROM jobs j JOIN attempts x ON x.job_id = j.id
-         WHERE j.kind = 'integration' AND j.project = ? AND x.state NOT IN ('stopped', 'failed', 'result_available')`,
+         WHERE j.kind = 'integration' AND j.project = ? AND x.worker = ? AND x.state NOT IN ('stopped', 'failed', 'result_available')`,
       )
-      .get(job.project);
+      .get(job.project, a.worker);
     if (busy) throw new Error("another integration is running in this project; integrations run one at a time");
 
     const t3 = this.hub.t3(a.worker);
@@ -424,8 +429,9 @@ export class Workflow {
         .prepare("INSERT OR REPLACE INTO ratings (attempt_id, category, stars, note, at) VALUES (?, ?, ?, ?, ?)")
         .run(attemptId, r.category, r.stars, r.note ?? null, Date.now());
       if (r.note && a.role) {
+        const dept = job.department && job.department !== "general" ? `departments/${slug(job.department)}/` : "";
         await this.vault.append(
-          `roles/${a.role}/feedback.md`,
+          `${dept}roles/${a.role}/feedback.md`,
           `- ${new Date().toISOString().slice(0, 10)} · ${r.category} ${"★".repeat(r.stars)} · "${job.title}": ${r.note}\n`,
         );
       }

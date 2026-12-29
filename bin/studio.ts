@@ -52,6 +52,7 @@ const HELP = `studio: run Studio on this machine. T3 Code (the local worker) run
   studio join <link>     make this machine support for a main Studio (link from \`studio lan\` there)
   studio leave           stop being support; \`studio\` runs a hub here again
   studio --no-browser    the same, without opening a browser
+  studio restart         restart Studio and its managed T3 in the background
   studio stop            stop a Studio that \`studio\` started
   studio lan             show the link for using Studio from another computer
   studio lan on|off      let other computers on your network in (with a key), or not
@@ -325,6 +326,29 @@ function stop(): boolean {
   return true;
 }
 
+async function restart() {
+  const url = SUPPORT ? T3_URL : URL_;
+  const previous = readRun();
+  if (linuxServiceActive() || (WIN && winTaskExists())) {
+    await service("restart");
+    if (process.exitCode) die("the Studio service could not be restarted");
+  } else {
+    if (!previous && await up(url)) die("This instance isn't managed by Studio. Restart it from its original launcher.");
+    needDeps();
+    stop();
+    mkdirSync(STATE_DIR, { recursive: true });
+    const log = openSync(join(STATE_DIR, "hub.log"), "a");
+    const child = spawn(process.execPath, [import.meta.filename, "--background"], {
+      cwd: STUDIO_DIR, detached: true, windowsHide: true, stdio: ["ignore", log, log],
+    });
+    closeSync(log);
+    child.unref();
+  }
+  if (!(await waitFor(url, 90)) || (previous && readRun()?.supervisor === previous.supervisor))
+    die(`Studio did not restart. Check logs in ${STATE_DIR}`);
+  say(`Studio restarted. ${url}`);
+}
+
 // ------------------------------------------------------------------ studio lan
 
 function lanLinks(key: string): string[] {
@@ -570,10 +594,24 @@ Start-ScheduledTask -TaskName '${TASK}'`);
     case "stop":
       if (!stop()) say("Studio wasn't running.");
       break;
-    case "restart":
-      stop();
-      ps(`Start-ScheduledTask -TaskName '${TASK}'`);
+    case "restart": {
+      // Windows can ignore a start while the prior task is still stopping.
+      const code = ps(`
+$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName '${TASK}' -TaskPath '\\'
+if ($task.State -eq 'Running') {
+  Stop-ScheduledTask -InputObject $task
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-ScheduledTask -TaskName '${TASK}' -TaskPath '\\').State -eq 'Running') {
+    if ((Get-Date) -ge $deadline) { throw 'Studio task did not stop' }
+    Start-Sleep -Milliseconds 250
+  }
+}`);
+      if (code) die("could not stop the Studio task");
+      stop(); // Also cover a manually started supervisor.
+      process.exitCode = ps(`$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName '${TASK}' -TaskPath '\\'`);
       break;
+    }
     case "status":
       say(`scheduled task '${TASK}'  ${winTaskExists() ? "registered (starts at login)" : "not registered"}`);
       if (SUPPORT) say(`main Studio ${SETTINGS.main}  ${(await up(SETTINGS.main!)) ? "reachable" : "not answering"}`);
@@ -783,6 +821,10 @@ switch (cmd) {
     break;
   case "stop":
     say(stop() ? "Studio stopped." : linuxServiceActive() ? "Studio runs as a service here: studio service stop" : "Studio wasn't started by `studio`.");
+    break;
+  case "restart":
+    if (rest.length) die("usage: studio restart");
+    await restart();
     break;
   case "lan":
     await lan(rest[0]);

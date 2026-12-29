@@ -1,0 +1,9 @@
+name: campaign-brief
+version: "0.1"
+title: Campaign Brief
+description: Structured campaign planning, positioning, and channel brief templates for marketing tasks.
+rules: rules.md
+skills: [campaign-plan]
+domain: marketing
+ui: { widget: notebook }
+game: { widget: notebook }

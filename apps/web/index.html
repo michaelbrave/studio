@@ -44,6 +44,7 @@
 
     <details class="side-section" id="projects-box" open>
       <summary><h2>Projects</h2> <span id="projects-summary" class="muted small"></span></summary>
+      <p class="muted small">Watch active T3 threads without taking over their tools or scheduling.</p>
       <ul id="projects" class="list"></ul>
       <details>
         <summary>New project</summary>
@@ -98,6 +99,11 @@
     </div>
 
     <div id="view-jobs" class="view" hidden>
+    <details id="routing-box" class="card routing-box">
+      <summary><strong>Model routing by role</strong> <span id="routing-summary" class="muted small"></span></summary>
+      <p class="muted small">Assign a default runtime instance and model per role. Applies to new jobs, board cards, reviews, and desk chat unless overridden.</p>
+      <div id="routing-table" class="routing-table"></div>
+    </details>
     <form id="job-form" class="card stack">
       <h2>New job</h2>
       <div class="job-grid">
@@ -109,13 +115,14 @@
           <div class="row" id="role-row">
             <label>Role <select name="role" required></select></label>
             <label>Runtime <select name="provider" required></select></label>
+            <label>Model <select name="model"></select></label>
           </div>
           <fieldset id="kit-picker" class="kit-picker">
             <legend>Kits</legend>
           </fieldset>
           <input name="title" placeholder="Job title" required />
           <textarea name="brief" rows="5" placeholder="Brief: what to do, and how we'll know it's done (acceptance criteria)" required></textarea>
-          <label class="check"><input type="checkbox" name="autoReview" checked /> Cross-check when done (a Code Critic reviews the result, on the other harness when possible)</label>
+          <label class="check"><input type="checkbox" name="autoReview" /> Cross-check when done (opt-in: a Code Critic reviews the diff on a lower-cost pass)</label>
           <button>Start job</button>
         </div>
         <div class="stack">
@@ -139,12 +146,17 @@
     </div>
     <div id="detail-agent"></div>
     <div id="detail-meta" class="muted"></div>
+    <div id="delivery" class="muted small"></div>
+    <form id="follow-up" class="stack" hidden>
+      <textarea aria-label="Follow-up instructions" placeholder="Send instructions in this thread…" maxlength="32000" required></textarea>
+      <button type="submit">Send follow-up</button>
+    </form>
     <div id="detail-actions" class="row detail-actions"></div>
     <div id="milestone"></div>
     <div id="requests"></div>
     <div id="rating"></div>
     <button id="cancel" class="danger">Cancel attempt</button>
-    <h3>State history</h3>
+    <h3 id="history-heading">State history</h3>
     <ol id="history" class="history"></ol>
     <h3>Agent activity</h3>
     <div id="activity" class="activity"></div>

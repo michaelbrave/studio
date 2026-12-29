@@ -512,3 +512,29 @@ integration; then test run 2 with parallel cards on both machines, driven from t
    and pairing for the household's machines?
 5. What is the minimal artifact/integration workflow for non-code projects? Establish it when
    adding the first such Kit, without assuming every output is a pull request.
+
+## 13. Candidate external tools, skills, and kits to consider (added 2026-12-21)
+
+Triaged from `SecondBrain/Inbox/Plato_Research.md` (full details in
+[Studio Orchestration and Gamedev Skills Digest](file:///E:/MasterHome/SecondBrain/Research/Studio/2026-12-21%20Studio%20Orchestration%20and%20Gamedev%20Skills%20Digest.md)
+and [Research Loops and Training Suite Digest](file:///E:/MasterHome/SecondBrain/Research/Research-Tooling/2026-12-21%20Research%20Loops%20and%20Training%20Suite%20Digest.md)).
+None are cloned or installed yet; evaluate them as we build the matching Studio stages and Kits:
+
+- **Orchestration, governance & delegation references (compare against Hub / Producer / Roles):**
+  - **[Paperclip](https://github.com/paperclipai/paperclip)** (MIT) — Org charts, roles, atomic task locks, budgets, approval gates, Skill Studio with evals, MCP gateway across Claude Code / Codex / Antigravity / OpenCode.
+  - **[SwarmCNS](https://github.com/novaspivack/eos)** *(redirects to `swarmcns/swarmcns`)* — Worktree file locks, SHA-256 verification receipts, cross-model review, rewind/negative memory.
+  - **[OpenWorker](https://github.com/andrewyng/openworker)** (MIT) — 4-tier governance (hard human floors, earned autonomy, audit trail, sandboxing) + `workerbots` CLI team mode.
+  - **[xagent](https://github.com/atbe/xagent)** (MIT, Go CLI + MCP) — Subscription-only cross-harness delegation (Claude Code / Codex / Antigravity / OpenCode) with worktree isolation and TLA+-verified state machine.
+  - **[partner-skill](https://github.com/cheese-cakee/partner-skill)** (MIT) — Deterministic pre-inbox worker gate (`FORK → QUARANTINE → PASS`, disjoint file globs, 2-strike quarantine, P0 halt).
+  - **[Coherence](https://github.com/PostHog/coherence)** (MIT) — Non-LLM structural/LSP/boundary checks plugged into Claude Code, Codex, and Antigravity hooks as a cheap pre-review QA gate.
+  - **[gw](https://github.com/aymendn/gw)** (MIT, Rust, macOS/Linux) — Local MCP gateway exposing 5 compact tools to cut schema bloat ~99% with OS write approvals; **[Skill-Venus](https://github.com/inclusionAI/Skill-Venus)** (Apache-2.0) — on-demand skill retriever for large Kit catalogs; **[Yardmaster](https://github.com/bartan34/yardmaster)** (MIT) — local agent-fleet/config-drift monitor.
+  - *Secondary design references:* [StaffDeck](https://github.com/OpenBMB/StaffDeck) (SOP state-machine skills), [Orca](https://orca.dev/) (parallel worktree UX), [Waku Agent](https://github.com/ShenSeanChen/waku-agent) (eval release gates), [mcpfs](https://github.com/openai/mcpfs) (FUSE-mounted MCP skills for sandboxed containers), [muse-tan](https://github.com/nyanshiba/muse-tan) (agent home-dir skill layout).
+- **Candidate game-making, 3D, audio, shader & UI Kits (for the GitHub Skill/MCP Catalog in §11):**
+  - **[awesome-gamedev-agent-skills](https://github.com/gamedev-skills/awesome-gamedev-agent-skills)** (Apache-2.0) — 82 gamedev skills across 12 engines + `router` skill + automated playtest "Game Loop" (`gameplay-programmer`, `game-designer`, `qa-lead`).
+  - **[Image 2 Sculpt](https://github.com/gokayfem/image-to-sculpt)** (MIT) & **[SUPRA-Tex](https://github.com/Supra-3D/SUPRA-Tex)** (MIT, Linux+NVIDIA) — Single-image 3D sculpting (Blender export) and PBR texturing with bundled agent skills (`blender-artist`, `environment-artist`).
+  - **[SfxForge](https://github.com/djgene01/SfxForge)** (MIT, Windows + MCP) & **[ChipTuneStudio](https://github.com/djgene01/ChipTuneStudio)** (MIT, Windows + MCP) — Agent-drivable procedural game SFX and 15-chip retro music synths over MCP (candidate Audio Kit).
+  - **[GLSL Studies](https://github.com/gokayfem/glsl-studies)** (MIT) — ~1,000 procedural GLSL ES 3.00 shaders for materials, terrain, and VFX (`environment-artist`).
+  - **[roblox-ai](https://github.com/isaiahagi/roblox-ai)** (MIT, CLI + MCP) — Curated game-feel/UI/VFX/CC0-SFX reference library usable by `game-designer` and `creative-director` across harnesses.
+  - **[emil-design-eng](https://aiforui.dev/skills/emil-design-eng)** (UI motion/interaction craft), **[open-diagram](https://www.tenex.co/skills/open-diagram)** (MIT, SVG/PNG architecture diagrams via MCP), **[be-delusional](https://github.com/DannyMac180/skills/tree/main/be-delusional)** (ambition-stretching prompt skill), and **[DesignWorld](https://huggingface.co/collections/FineEnvs/designworld)** (design-app MCP eval/trajectories).
+- **Candidate `researcher` Role Kit additions:**
+  - [research-loop-skills](https://github.com/wrencanfly/research-loop-skills), [imozuru](https://github.com/MaryCache/imozuru), [firecrawl](https://github.com/firecrawl/firecrawl), and [google-colab-cli](https://github.com/googlecolab/google-colab-cli) (Antigravity `colab-operator` plugin).

@@ -1,0 +1,24 @@
+name: worker
+version: "0.1"
+title: General Worker
+department: General
+domain: core
+description: General-purpose agent that handles coding, documentation, and operational tasks in one persistent thread without specialist fragmentation.
+runtime: { preferred: claude, fallback: [codex, opencode] }
+model: { default: claude-sonnet-5-5, tier: standard, effort: medium }
+soul: soul.md
+rules: rules.md
+permissions:
+  preset: workspace-write
+  deny: ["Bash(git push*)"]
+kits:
+  default: [handoff, guardrails]
+  optional: [code-review, design-docs, campaign-brief, seo-audit]
+memory:
+  read: ["studio/", "projects/{project}/"]
+  write: ["projects/{project}/inbox/"]
+ui:
+  color: "#4a8fe7"
+game:
+  points: [tech, polish]
+  categories: [general]

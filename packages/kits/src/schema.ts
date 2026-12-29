@@ -4,11 +4,14 @@
 // duties, how it runs, and which Kits it may equip. A Kit is a bundle of tools an agent equips:
 // skills, MCP servers, tool-usage rules and permissions. Kits show up as widgets on the desk.
 
-export const PROVIDERS = ["claude", "codex", "opencode"] as const;
+export const PROVIDERS = ["claude", "codex", "opencode", "commandcode", "commandcode-api"] as const;
 export type Provider = (typeof PROVIDERS)[number];
 
 export const PERMISSION_PRESETS = ["read-only", "workspace-write", "full-access"] as const;
 export type PermissionPreset = (typeof PERMISSION_PRESETS)[number];
+
+export const MODEL_TIERS = ["fast", "standard", "deep"] as const;
+export type ModelTier = (typeof MODEL_TIERS)[number];
 
 export interface RoleManifest {
   name: string;
@@ -19,13 +22,16 @@ export interface RoleManifest {
   department: string;
   description: string;
   runtime: { preferred: Provider; fallback: Provider[] };
-  model: { default?: string; effort?: string };
+  model: { default?: string; effort?: string; tier?: ModelTier };
   soul?: string;
   rules?: string;
   permissions: { preset: PermissionPreset; allow: string[]; deny: string[] };
   /** `default` are equipped unless the job says otherwise; `optional` may be added per job. */
   kits: { default: string[]; optional: string[] };
   memory: { read: string[]; write: string[] };
+  domain?: string;
+  tags?: string[];
+  ui?: { color?: string };
   game: { points: string[]; categories: string[] };
 }
 
@@ -38,8 +44,12 @@ export interface KitManifest {
   rules?: string;
   skills: string[];
   mcp?: string;
+  gateway?: string[];
   permissions: { allow: string[]; deny: string[] };
   requires: { capabilities: string[] };
+  domain?: string;
+  tags?: string[];
+  ui?: { widget?: string };
   /** The desk widget that represents this Kit in the studio view. */
   game: { widget: string };
 }
@@ -141,6 +151,7 @@ export function parseRoleManifest(raw: unknown): RoleManifest {
   const permissions = r.sub(root, "permissions", "permissions");
   const kits = r.sub(root, "kits", "kits");
   const memory = r.sub(root, "memory", "memory");
+  const ui = r.sub(root, "ui", "ui");
   const game = r.sub(root, "game", "game");
 
   return r.done({
@@ -150,7 +161,11 @@ export function parseRoleManifest(raw: unknown): RoleManifest {
     department: r.str(root, "department", "department") ?? "General",
     description: r.str(root, "description", "description") ?? "",
     runtime: { preferred: preferred ?? "claude", fallback },
-    model: { default: r.str(model, "default", "model.default"), effort: r.str(model, "effort", "model.effort") },
+    model: {
+      default: r.str(model, "default", "model.default"),
+      effort: r.str(model, "effort", "model.effort"),
+      tier: r.oneOf(r.str(model, "tier", "model.tier"), MODEL_TIERS, "model.tier"),
+    },
     soul: r.str(root, "soul", "soul"),
     rules: r.str(root, "rules", "rules"),
     permissions: {
@@ -162,6 +177,9 @@ export function parseRoleManifest(raw: unknown): RoleManifest {
     },
     kits: { default: r.names(kits, "default", "kits.default"), optional: r.names(kits, "optional", "kits.optional") },
     memory: { read: r.list(memory, "read", "memory.read"), write: r.list(memory, "write", "memory.write") },
+    domain: r.str(root, "domain", "domain"),
+    tags: r.list(root, "tags", "tags"),
+    ui: { color: r.str(ui, "color", "ui.color") },
     game: { points: r.list(game, "points", "game.points"), categories: r.list(game, "categories", "game.categories") },
   });
 }
@@ -172,7 +190,9 @@ export function parseKitManifest(raw: unknown): KitManifest {
   const name = r.name(root);
   const permissions = r.sub(root, "permissions", "permissions");
   const requires = r.sub(root, "requires", "requires");
+  const ui = r.sub(root, "ui", "ui");
   const game = r.sub(root, "game", "game");
+  const widget = r.str(ui, "widget", "ui.widget") ?? r.str(game, "widget", "game.widget") ?? "toolbox";
 
   return r.done({
     name,
@@ -182,8 +202,12 @@ export function parseKitManifest(raw: unknown): KitManifest {
     rules: r.str(root, "rules", "rules"),
     skills: r.names(root, "skills", "skills"),
     mcp: r.str(root, "mcp", "mcp"),
+    ...(root.gateway !== undefined ? { gateway: r.names(root, "gateway", "gateway") } : {}),
     permissions: { allow: r.list(permissions, "allow", "permissions.allow"), deny: r.list(permissions, "deny", "permissions.deny") },
     requires: { capabilities: r.list(requires, "capabilities", "requires.capabilities") },
-    game: { widget: r.str(game, "widget", "game.widget") ?? "toolbox" },
+    domain: r.str(root, "domain", "domain"),
+    tags: r.list(root, "tags", "tags"),
+    ui: { widget },
+    game: { widget },
   });
 }

@@ -1,0 +1,24 @@
+name: content-strategist
+version: "0.1"
+title: Content Strategist
+department: Marketing
+domain: marketing
+description: Writes store pages, devlogs, newsletters, social threads, and video scripts grounded in product reality.
+runtime: { preferred: claude, fallback: [codex, opencode] }
+model: { default: claude-sonnet-5-5, tier: fast, effort: low }
+soul: soul.md
+rules: rules.md
+permissions:
+  preset: workspace-write
+  deny: ["Bash(git push*)"]
+kits:
+  default: [handoff, campaign-brief]
+  optional: [seo-audit]
+memory:
+  read: ["departments/marketing/", "projects/{project}/"]
+  write: ["projects/{project}/inbox/"]
+ui:
+  color: "#d35400"
+game:
+  points: [polish]
+  categories: [copywriting]

@@ -21,6 +21,7 @@ const DESKS = [
 ];
 const BOARD_SPOT = { x: -6.05, z: -1.1, ry: -1.15 };
 const ANIM_FPS = 24;
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 /** Height of a desk's top surface, and the size of the Kit widgets standing on it. */
 const DESK_TOP = 0.725;
 const WIDGET_SIZE = 0.17;
@@ -263,7 +264,7 @@ export function mountOffice(el, opts) {
   stage = esc("div", "o3-stage");
   container.append(stage);
 
-  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -276,7 +277,7 @@ export function mountOffice(el, opts) {
   controls.enableDamping = true;
   controls.dampingFactor = 0.12;
   controls.screenSpacePanning = true;
-  controls.minZoom = 0.55;
+  controls.minZoom = 0.15;
   controls.maxZoom = 3.5;
   controls.minPolarAngle = 0.35;
   controls.maxPolarAngle = 1.3;
@@ -287,10 +288,12 @@ export function mountOffice(el, opts) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveView, 200);
   });
-  controls.addEventListener("start", () => {
-    stopTour();
-    userMoved = true;
-  });
+  let down = null;
+  controls.addEventListener("start", stopTour);
+  renderer.domElement.addEventListener("wheel", () => { userMoved = true; }, { capture: true });
+  renderer.domElement.addEventListener("pointermove", e => {
+    if (e.buttons && down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) userMoved = true;
+  }, { capture: true });
 
   hemi = new THREE.HemisphereLight("#ffffff", "#b8b2a6", 1.6);
   scene3d.add(hemi);
@@ -316,12 +319,14 @@ export function mountOffice(el, opts) {
   new ResizeObserver(resize).observe(stage);
   renderer.domElement.addEventListener("pointermove", onPointerMove);
   renderer.domElement.addEventListener("pointerleave", () => setHovered(null));
-  let down = null;
   renderer.domElement.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
   renderer.domElement.addEventListener("pointerup", (e) => {
-    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;
+    const start = down;
+    down = null;
+    if (!start || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 5) return;
     const hit = pick(e);
-    showPopover(hit);
+    showPopover(null);
+    if (hit) { setHovered(null); onSelect(hit); }
   });
   window.addEventListener("keydown", (e) => {
     if (!visible || e.target.closest?.("input, textarea, select")) return;
@@ -371,7 +376,7 @@ function buildFloor(floor, index) {
   const f = { group, y, index };
 
   // Slab, rug, walls, railings.
-  const slabMat = mat("#eeece8");
+  const slabMat = mat("#ceb89f");
   const slab = box(ROOM_W + 0.4, 0.3, ROOM_D + 0.4, slabMat, 0, -0.15, 0);
   slab.castShadow = false;
   group.add(slab);
@@ -381,7 +386,24 @@ function buildFloor(floor, index) {
   rug.castShadow = false;
   group.add(rug);
 
-  const wallMat = mat("#f7f6f3");
+  // Inlaid runners leave a clear aisle between the two desk rows.
+  for (const z of [-1.8, 1.2]) {
+    const runner = box(9, 0.012, 2.25, mat("#617e80"), 0.7, 0.008, z);
+    runner.castShadow = false;
+    group.add(runner);
+    for (const end of [-1,1]) group.add(box(8.9, .004, .025, mat("#c6d6c9"), .7, .016, z + end * 1.05));
+  }
+  const trim = mat("#996547");
+  group.add(box(14.4,.1,.24,trim,0,3,-4.1), box(.24,.1,8.4,trim,-7.1,3,0));
+  // A low bookcase at the end of the window, away from the sight lines to desks.
+  const books = ["#ba6250", "#54818a", "#e7b355", "#5b6081", "#ece2c5"];
+  for (const y of [.1,.55,1]) group.add(box(1.45,.07,.48,trim,5.96,y,-3.72));
+  for (const x of [5.27,6.65]) group.add(box(.07,1,.48,trim,x,.5,-3.72));
+  for (let i=0; i<14; i++) {
+    const height = .24 + (i*7%5)*.032;
+    group.add(box(.106,height,.31,mat(books[i%5]),5.4+(i%7)*.125,.135+height/2+Math.floor(i/7)*.45,-3.69));
+  }
+  const wallMat = mat("#e5e3d9");
   group.add(box(ROOM_W + 0.4, WALL_H, 0.2, wallMat, 0, WALL_H / 2, -ROOM_D / 2 - 0.1));
   group.add(box(0.2, WALL_H, ROOM_D + 0.4, wallMat, -ROOM_W / 2 - 0.1, WALL_H / 2, 0));
   const glass = new THREE.MeshStandardMaterial({ color: "#cfe6f5", transparent: true, opacity: 0.25, roughness: 0.1 });
@@ -402,11 +424,10 @@ function buildFloor(floor, index) {
         g.textAlign = "left";
         g.textBaseline = "alphabetic";
         g.font = "800 92px system-ui, sans-serif";
-        g.fillText(floor.worker, 8, 110);
-        const nameW = g.measureText(floor.worker).width;
+        g.fillText(floor.worker, 8, 110, w - 16);
         g.font = "600 40px system-ui, sans-serif";
         g.fillStyle = "#8a8f9c";
-        g.fillText(`Floor ${index + 1}${floor.local ? " · this machine" : ""}`, Math.min(nameW + 28, w - 330), 110);
+        g.fillText(`Floor ${index + 1}${floor.local ? " · this machine" : ""}`, 8, 164);
       }),
     }),
   );
@@ -465,8 +486,18 @@ function buildFloor(floor, index) {
 function desk(x, z) {
   const g = new THREE.Group();
   g.position.set(x, 0, z);
-  const top = mat("#f4f2ee");
-  const leg = mat("#d8d4cc");
+  const top = mat("#e8bd8e");
+  const leg = mat("#43565d");
+  g.add(box(1.12,.009,.51,mat("#405561"),-.04,.728,-.06));
+  // Warm task lamp and a visible status strip on the camera-facing monitor back.
+  const brass = mat("#bd8758", { metalness: .45, roughness: .4 });
+  const shadeMat = new THREE.MeshStandardMaterial({ color: "#f5d8a1", emissive: "#000000" });
+  g.userData.lamp = shadeMat;
+  g.add(cyl(.11,.12,.025,brass,.66,.74,.23), cyl(.017,.017,.45,brass,.66,.97,.23),
+    cyl(.073,.145,.145,shadeMat,.66,1.21,.23));
+  const shadow = cyl(.39,.39,.006,mat("#27343a",{ transparent:true, opacity:.24 }),0,.019,-.78);
+  shadow.castShadow = false;
+  g.add(shadow);
   g.add(box(1.6, 0.05, 0.8, top, 0, 0.7, 0), box(0.05, 0.68, 0.72, leg, -0.76, 0.34, 0), box(0.05, 0.68, 0.72, leg, 0.76, 0.34, 0), box(1.5, 0.3, 0.03, leg, 0, 0.5, 0.3));
   // Monitor to the side, so it never covers a shirt print.
   const mon = new THREE.Group();
@@ -478,7 +509,7 @@ function desk(x, z) {
   const screen = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.38, 0.035), [mat("#2b2f38"), mat("#2b2f38"), mat("#2b2f38"), mat("#2b2f38"), mat("#2b2f38"), screenMat]);
   screen.position.set(0, 0.38, 0);
   screen.castShadow = true;
-  mon.add(screen);
+  mon.add(screen, box(.39,.028,.008,screenMat,0,.25,.019));
   g.add(mon);
   g.userData.screenMat = screenMat;
   g.add(box(0.5, 0.02, 0.16, mat("#3a3f4b"), 0.05, 0.735, -0.22));
@@ -504,6 +535,7 @@ function plant(x, z, s) {
 
 /** Sticky notes on the board and the TV numbers, for this floor's projects. */
 function paintBoard(f, worker) {
+  for (const note of f.notes.children) note.geometry.dispose();
   f.notes.clear();
   const columns = ["backlog", "ready", "doing", "review", "done"];
   const cards = (col) => (current.wall[col] ?? []).filter((c) => c.project.startsWith(`${worker}/`));
@@ -554,10 +586,15 @@ function paintBoard(f, worker) {
 function syncFloors() {
   const names = current.floors.map((f) => f.worker).join("|");
   if (syncFloors.key !== names) {
-    for (const f of floors.values()) scene3d.remove(f.group);
+    for (const id of [...agents.keys()]) removeAgent(id);
+    for (const f of floors.values()) {
+      scene3d.remove(f.group);
+      disposeOwned(f.group);
+    }
     floors.clear();
     current.floors.forEach((fl, i) => buildFloor(fl, i));
     syncFloors.key = names;
+    applyDayNight();
   }
   for (const fl of current.floors) {
     const f = floors.get(fl.worker);
@@ -566,7 +603,7 @@ function syncFloors() {
   }
   if (!viewRestored || selectedFloor === null || !floors.has(selectedFloor)) {
     const waiting = current.agents.find((a) => a.pose === "waiting");
-    if (!viewRestored && savedView && floors.has(savedView.floor)) {
+    if (!viewRestored && savedView?.manual && floors.has(savedView.floor)) {
       selectedFloor = savedView.floor;
       controls.target.fromArray(savedView.target);
       camera.position.fromArray(savedView.position);
@@ -642,9 +679,9 @@ function paintCapPatch(rec) {
 function buildAgent(a) {
   const look = a.look >>> 0;
   const skin = mat(SKIN[look % SKIN.length], { roughness: 0.7 });
-  const hairM = mat(HAIR[(look >> 3) % HAIR.length]);
-  const pants = mat(PANTS[(look >> 6) % PANTS.length]);
-  const capColor = DEPARTMENT_CAPS[a.department] ?? "#3b4252";
+  const hairM = mat(HAIR[(look >>> 3) % HAIR.length]);
+  const pants = mat(PANTS[(look >>> 6) % PANTS.length]);
+  const capColor = DEPARTMENT_CAPS[a.department] ?? ["#3b4252","#935159","#416b57","#6a5687","#986731"][look % 5];
 
   const root = new THREE.Group();
   const body = new THREE.Group(); // bobs and leans
@@ -714,6 +751,21 @@ function buildAgent(a) {
   const hairBall = sphere(0.2, hairM, 0, 0.0, -0.045);
   hairBall.scale.set(1.04, 0.9, 0.95);
   head.add(hairBall);
+  if (look % 3 === 0) {
+    const frames = mat("#293139");
+    for (const side of [-1, 1]) {
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(.059,.009,6,20),frames);
+      rim.position.set(side*.073,-.034,.208);
+      head.add(rim);
+    }
+    head.add(box(.04,.011,.012,frames,0,-.03,.211));
+  } else if (look % 3 === 1) {
+    for (const side of [-1,1]) {
+      const ear = cyl(.083,.083,.065,mat("#26334a"),side*.205,0,0);
+      ear.rotation.z = Math.PI/2;
+      head.add(ear);
+    }
+  }
   const eye = mat("#1b1b1f", { roughness: 0.3 });
   rec.eyes = [-1, 1].map((side) => {
     const e = sphere(0.027, eye, side * 0.072, -0.035, 0.19);
@@ -778,6 +830,13 @@ function buildAgent(a) {
   // Kit widgets stand on the agent's desk: they belong to the floor, not to the agent's body, so
   // they stay put on the desktop whether it sits, stands or walks off for a coffee.
   rec.widgets = new THREE.Group();
+  const keepsake = mat(["#cb5a51","#eead49","#8baabf","#92bf9c","#a495c2"][look % 5]);
+  if (look % 2) {
+    rec.widgets.add(cyl(.078,.057,.13,keepsake,-.68,.795,.23),
+      sphere(.086,mat("#4c9064"),-.68,.9,.23), sphere(.054,mat("#83a942"),-.62,.96,.23));
+  } else {
+    rec.widgets.add(box(.26,.038,.19,keepsake,-.64,.753,.23),box(.24,.026,.18,mat("#f6ead0"),-.64,.78,.23));
+  }
   a.kits.slice(0, 6).forEach((k, i) => {
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: emojiTexture(WIDGETS[k.widget] ?? WIDGETS.toolbox) }));
     s.scale.setScalar(WIDGET_SIZE);
@@ -974,19 +1033,24 @@ function applyPose(rec) {
   if (f && a.desk != null) {
     const deskObj = f.group.children.filter((c) => c.userData.isDesk)[a.desk];
     const sm = deskObj?.userData.screenMat;
+    if (deskObj) deskObj.userData.lamp.emissive.set(a.pose === "waiting" ? "#ff9900" : a.pose === "working" ? "#cb8744" : "#000000");
     if (sm) sm.emissive.set(a.pose === "working" ? "#3aa0ff" : a.pose === "waiting" ? "#b97a10" : "#000000");
   }
   rec.screenDesk = a.desk;
 }
 
 function resetScreens() {
-  for (const f of floors.values()) for (const d of f.group.children) if (d.userData.isDesk) d.userData.screenMat.emissive.set("#000000");
+  for (const f of floors.values()) for (const d of f.group.children) if (d.userData.isDesk) {
+    d.userData.screenMat.emissive.set("#000000");
+    d.userData.lamp.emissive.set("#000000");
+  }
 }
 
 function syncAgents() {
   const seen = new Set();
   resetScreens();
   for (const a of current.agents) {
+    if (a.desk == null && !a.visiting) continue;
     seen.add(a.attemptId);
     let rec = agents.get(a.attemptId);
     if (rec && rec.key !== appearanceKey(a)) {
@@ -1006,6 +1070,19 @@ function syncAgents() {
   for (const id of [...agents.keys()]) if (!seen.has(id)) removeAgent(id);
 }
 
+// The palette and sprite glyphs are shared. All other meshes own their geometry.
+function disposeOwned(group) {
+  const shared = new Set(mats.values());
+  group.traverse(obj => {
+    if (!obj.isSprite) obj.geometry?.dispose();
+    for (const m of [obj.material].flat()) {
+      if (!m || shared.has(m)) continue;
+      if (!obj.isSprite) m.map?.dispose();
+      m.dispose();
+    }
+  });
+}
+
 function removeAgent(id) {
   const rec = agents.get(id);
   if (!rec) return;
@@ -1014,7 +1091,8 @@ function removeAgent(id) {
   endWander(rec);
   rec.restartBtn?.remove();
   hitTargets.splice(hitTargets.indexOf(rec.hit), 1);
-  rec.shirtTex.dispose();
+  disposeOwned(rec.root);
+  disposeOwned(rec.widgets);
   agents.delete(id);
   if (hovered === id) setHovered(null);
   if (popoverFor === id) showPopover(null);
@@ -1197,7 +1275,7 @@ function animate(t) {
     rec.head.rotation.set(0, 0, 0);
     rec.bubble.scale.setScalar(0.38);
     for (const e of rec.eyes) e.scale.y = 1;
-    if (a.pose === "idle" && a.desk != null && (rec.wander || wanderDue(rec, s))) {
+    if (!reduced.matches && a.pose === "idle" && a.desk != null && (rec.wander || wanderDue(rec, s))) {
       stepWander(rec, s);
       const hl = hovered === a.attemptId || popoverFor === a.attemptId;
       rec.shirtMat.emissive.set(hl ? "#2a2a2a" : "#000000");
@@ -1213,6 +1291,13 @@ function animate(t) {
     }
     switch (a.pose) {
       case "working":
+        if (rec.seated && /\b(read|reading|inspect|test|tests|testing)\b/i.test(a.doing ?? "")) {
+          rec.body.rotation.x = .13;
+          rec.head.rotation.y = -.48;
+          rec.head.rotation.x = .1 + .035 * Math.sin(s * 1.3 + p);
+          r.rotation.x = -.8;
+          break;
+        }
         if (rec.seated) {
           l.rotation.x = -1.15 + Math.sin(s * 14 + p) * 0.1;
           r.rotation.x = -1.15 + Math.sin(s * 14 + p + 2) * 0.1;
@@ -1372,7 +1457,7 @@ function placeSun(y) {
 
 function stepTween(now) {
   if (!tween) return false;
-  const k = Math.min(1, (now - tween.t0) / tween.dur);
+  const k = reduced.matches ? 1 : Math.min(1, (now - tween.t0) / tween.dur);
   const e = k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
   controls.target.lerpVectors(tween.fromT, tween.toT, e);
   camera.position.lerpVectors(tween.fromP, tween.toP, e);
@@ -1424,14 +1509,15 @@ function frame(now) {
   const moving = stepTween(now);
   const damping = controls.update();
   const busy = moving || damping || controls.autoRotate;
+  const continuous = !reduced.matches && animating();
   // Idle animation runs at a gentle frame rate; camera moves run at full rate.
-  if (busy || now - lastFrame >= 1000 / ANIM_FPS || !lastFrame) {
+  if (!continuous || busy || now - lastFrame >= 1000 / ANIM_FPS || !lastFrame) {
     lastFrame = now;
-    animate(now);
+    animate(reduced.matches ? 0 : now);
     renderer.render(scene3d, camera);
     positionOverlays();
   }
-  if (busy || animating()) raf = requestAnimationFrame(frame);
+  if (busy || continuous) raf = requestAnimationFrame(frame);
 }
 
 // ------------------------------------------------------------------ picking
@@ -1475,7 +1561,7 @@ function screenOf(id, lift = 2.15) {
 /** A Restart button over each failed agent on this floor, so getting it going again is one click. */
 function placeRestartButtons() {
   for (const [id, rec] of agents) {
-    const show = onRestart && rec.data.pose === "failed" && rec.data.floor === selectedFloor && !rec.data.attemptId.startsWith("staff:");
+    const show = onRestart && rec.data.canRestart && rec.data.floor === selectedFloor && !rec.data.attemptId.startsWith("staff:");
     if (!show) {
       if (rec.restartBtn) rec.restartBtn.hidden = true;
       continue;
@@ -1524,7 +1610,7 @@ function showPopover(id) {
   const a = agents.get(id).data;
   const pose = POSE[a.pose] ?? POSE.preparing;
   const kits = a.kits.map((k) => `${WIDGETS[k.widget] ?? WIDGETS.toolbox} ${k.title}`).join("  ");
-  const open = esc("button", "o3-primary", a.pose === "waiting" ? "Review request" : a.pose === "done" ? "Review result" : a.jobId ? "Open job" : "Give a job");
+  const open = esc("button", "o3-primary", a.attemptId.startsWith("watch-") ? "Open session" : a.pose === "waiting" ? "Review request" : a.pose === "done" ? "Review result" : a.jobId ? "Open job" : "Give a job");
   open.addEventListener("click", () => {
     showPopover(null);
     onSelect(a.attemptId);
@@ -1535,7 +1621,7 @@ function showPopover(id) {
   const status = esc("div", "o3-pop-status", a.pose === "done" ? capitalize(a.status) : pose.label);
   status.style.color = pose.color;
   const extra = esc("div", "o3-pop-actions");
-  if (a.pose === "failed" && onRestart) {
+  if (a.canRestart && onRestart) {
     const b = esc("button", "o3-primary", "↻ Restart");
     b.title = "Send it back to work where it stopped (e.g. after a usage limit)";
     b.addEventListener("click", () => {
@@ -1586,7 +1672,7 @@ export function focusAgent(id) {
   tween = { t0: performance.now(), dur: 500, fromT: controls.target.clone(), toT: p, fromP: camera.position.clone(), toP: p.clone().add(off) };
   camera.zoom = Math.max(camera.zoom, 1.6);
   camera.updateProjectionMatrix();
-  setTimeout(() => showPopover(id), 520);
+  setTimeout(() => { if (agents.has(id)) showPopover(id); }, reduced.matches ? 0 : 520);
   kick();
 }
 
@@ -1668,13 +1754,13 @@ function applyDayNight() {
   container.classList.toggle("o3-night", night);
   hud.day.classList.toggle("on", !night);
   hud.nightB.classList.toggle("on", night);
-  const bg = night ? "#0f1320" : "#e7e7ea";
-  renderer.setClearColor(bg);
-  scene3d.background = new THREE.Color(bg);
+  const bg = night ? "#141d31" : "#d8e4e3";
+  renderer.setClearColor(bg, 0);
+  stage.style.background = "radial-gradient(ellipse at 52% 45%, " + (night ? "#30415a" : "#faf4e9") + ", " + bg + " 75%)";
   hemi.intensity = night ? 0.45 : 1.6;
-  hemi.color.set(night ? "#8ea2ff" : "#ffffff");
+  hemi.color.set(night ? "#9bb5f0" : "#d9eeff");
   sun.intensity = night ? 0.35 : 2.0;
-  sun.color.set(night ? "#9fb3ff" : "#ffffff");
+  sun.color.set(night ? "#a6bafa" : "#fff0db");
   nightLights.visible = night;
   for (const f of floors.values()) {
     f.windowMat.color.set(night ? "#1b2747" : "#bfe3ff");
@@ -1705,7 +1791,8 @@ function agentRow(a, action) {
   }
   row.addEventListener("click", () => {
     toggleDrop(null);
-    focusAgent(a.attemptId);
+    if (agents.has(a.attemptId)) focusAgent(a.attemptId);
+    else onSelect(a.attemptId);
   });
   return row;
 }
@@ -1764,7 +1851,7 @@ function renderDrop() {
     const poses = hud.dropFor === "unknown" ? ["unknown", "offline"] : [hud.dropFor];
     for (const a of all.filter((x) => poses.includes(x.pose))) {
       const action =
-        a.pose === "failed" && onRestart
+        a.canRestart && onRestart
           ? { label: "↻ Restart", run: () => onRestart(a.attemptId) }
           : a.pose === "waiting"
             ? { label: "Review", run: () => onSelect(a.attemptId) }
@@ -1794,7 +1881,7 @@ function renderAttention() {
   };
   for (const a of all.filter((x) => x.pose === "waiting")) row("waiting", who(a), `Needs you · ${a.jobTitle}`, "Review", () => onSelect(a.attemptId), a.attemptId);
   for (const a of all.filter((x) => x.pose === "failed" && !x.attemptId.startsWith("staff:")))
-    row("failed", who(a), `Failed · ${a.jobTitle}`, onRestart ? "↻ Restart" : "Open", () => (onRestart ? onRestart(a.attemptId) : onSelect(a.attemptId)), a.attemptId);
+    row("failed", who(a), `Failed · ${a.jobTitle}`, a.canRestart && onRestart ? "↻ Restart" : "Open", () => (a.canRestart && onRestart ? onRestart(a.attemptId) : onSelect(a.attemptId)), a.attemptId);
   const review = current.toReview ?? [];
   for (const r of review.slice(0, 3)) {
     const here = all.find((a) => a.attemptId === r.attemptId);
@@ -1816,11 +1903,13 @@ function renderHud() {
   const count = (pose) => all.filter((a) => a.pose === pose).length;
   const fl = current.floors.find((f) => f.worker === selectedFloor);
 
+  const delayed = document.body.classList.contains("stale") || (fl && (!fl.online || all.some(a => a.floor === selectedFloor && a.pose === "offline")));
   hud.title.replaceChildren(
     esc("span", "o3-logo", "◆"),
     esc("strong", "", "Studio Office"),
     fl ? esc("span", "o3-floor-tag", `${fl.worker} · floor ${current.floors.indexOf(fl) + 1}`) : "",
-    esc("span", "o3-live", `Live · ${clock()}`),
+    esc("span", delayed ? "o3-live old" : "o3-live",
+      delayed ? "Sync delayed" : `Live · ${clock()}`),
   );
 
   // Floors: only a chooser when there is more than one.

@@ -3,8 +3,8 @@ version: "0.3"
 title: Code Critic
 department: Review
 description: Reviews one exact commit against its job brief and reports findings. Never changes the work it reviews.
-runtime: { preferred: codex, fallback: [claude, opencode] }
-model: { effort: high }
+runtime: { preferred: claude, fallback: [codex, opencode] }
+model: { default: claude-sonnet-5-5, effort: low }
 soul: soul.md
 rules: rules.md
 # The critic works in its own disposable worktree of the branch under review, so it may run tests

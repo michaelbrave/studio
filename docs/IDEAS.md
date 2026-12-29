@@ -552,6 +552,11 @@ reuse, where it happens, is identified with its license.
 (`apps/hub/src/access.ts`), and the [README](../README.md). Commits `b79615d`, `391bb83` and
 `5e92f22`. The Windows install had not been tested on a real Windows machine as of 2026-11-13.
 
+**Updates (2026-12-15):** Mike requested `studio restart` for terminal use.
+The [launcher](../bin/studio.ts) now reuses the installed service or starts a
+background supervisor and waits for availability. This keeps the login setup intact
+and avoids a separate stop and start. [Command reference](../README.md).
+
 ### IDEA-023 — This record, kept by every agent
 
 **Recorded:** 2026-11-15 · **Status:** Adopted
@@ -569,6 +574,86 @@ to it as features are added.
 OpenCode and other AGENTS.md-aware tools. [CLAUDE.md](../CLAUDE.md) imports it for Claude Code.
 Studio's Kit compiler composes these project files with a Kit's instructions instead of
 replacing them (`packages/kits/src/compile.ts`), so agents dispatched by Studio see them too.
+
+### IDEA-024 — Token-efficiency redesign: warm thread reuse, opt-in diff reviews, model tiers, and full token accounting
+
+**Recorded:** 2026-12-03 · **Status:** Shipped
+**Relationship:** Original contribution (Mike + Claude Code audit in `HANDOFF.md` + Antigravity audit)
+
+**Sources and contributors:** Mike, Claude Code (`HANDOFF.md`, 2026-12-03), Antigravity (2026-12-03).
+
+**Problem:** Real usage from the Nov 14–15 `hub.db` run (51 jobs) showed Studio spending far more tokens than a single session: unconditional automatic cross-checks (21 high-effort reviews for 29 work jobs, even on docs/copy), fresh cold threads for every follow-up/fix, Opus-default Studio Manager with 18 MCP tools, silently dropped `effort` settings, flagship `models[0]` fallbacks, and volatile main-agent-only token counts.
+
+**Decision and reasoning:**
+- Keep the 3D office view (Mike: not up for removal).
+- Reuse warm threads for follow-ups and fixes (`Hub.continueAttempt`, `POST /api/attempts/:id/continue`, `studio_continue`) while freezing the attempt's initial `memory_brief` so resumes never bust prompt caching; offer `handoff-fresh` when a thread goes cold past cache TTL.
+- Make cross-checks opt-in (`auto_review` default `0`), lower `critic` to Sonnet + `effort: low`, wire `CompileResult.effort` into T3 `modelSelection.options`, include the handoff excerpt in the review brief, and enforce a P0/P1-only blocking rule.
+- Replace vendor-only flagship fallbacks with provider-agnostic tiers (`fast` / `standard` / `deep`, `apps/hub/src/tiers.ts`), downgrade `studio-manager` to Sonnet with slimmed rules and section-filtered `studio_catalog`, and add direct dispatch (`POST /api/dispatch`).
+- Persist full per-attempt token counts (including subagent turns, cache hit rate, and estimated USD cost) in SQLite `attempt_tokens` with `GET /api/tokens/summary`.
+
+**Tradeoffs:** Opt-in reviews shift review discipline to the caller or task template; cost estimates use approximate per-million rates for relative visibility rather than exact billing.
+
+**Result:** `apps/hub/src/hub.ts`, `apps/hub/src/t3Worker.ts`, `apps/hub/src/desk.ts`, `apps/hub/src/tokens.ts`, `apps/hub/src/tiers.ts`, `apps/hub/src/mcp.ts`, `roles/critic/role.yaml`, `roles/studio-manager/*`, `apps/hub/test/p0-audit.test.ts`, `apps/hub/test/p1-gateway-warm.test.ts`. Shipped.
+
+### IDEA-025 — Task-scoped hot-swappable Hub MCP Gateway
+
+**Recorded:** 2026-12-03 · **Status:** Shipped
+**Relationship:** Adaptation of IDEA-006 ("Equip skills and tools for the job")
+
+**Sources and contributors:** Mike (goal: task-scoped hot-swappable MCPs rather than permanently installing servers into harnesses); design and implementation by Antigravity (2026-12-03).
+
+**Problem:** Stock T3 `0.1.3` has no per-thread `mcpServers` launch parameter; static `.mcp.json` overlays fail on remote workers (`remoteKit.ts` rejects root files) and tracked-config repos, cannot hot-swap MCPs mid-thread on persistent sessions, copy plaintext secrets into staff kits, and bloat every turn with full downstream tool schemas.
+
+**Decision and reasoning:** Host a centralized Streamable HTTP MCP Gateway on the Hub (`/mcp/gw/:token`, `apps/hub/src/mcpGateway.ts`) backed by a Hub-only MCP registry (`~/.config/studio/mcps.yaml`, `${ENV_VAR}` runtime expansion, `apps/hub/src/mcpRegistry.ts`), SQLite `session_grants`, and a lazy pooled downstream client manager (`McpPool`). Expose 3 constant meta-tools (`kit_tools_list`, `kit_tool_help`, `kit_tool_call`) so swapping MCP grants mid-thread (`POST /api/attempts/:id/mcps`, `studio_grant_mcps`) requires zero CLI restart, keeps schema cost constant (~250 tokens), preserves prompt cache, keeps secrets off worktrees, and enforces read-only and L2 approval gates uniformly across Claude, Codex, and OpenCode.
+
+**Tradeoffs:** Agents take one discovery call (`kit_tools_list` / `kit_tool_help`) before calling an unfamiliar downstream tool; remote Claude workers still need either a machine-level gateway registration or an optional future upstream T3 `mcpServers` seam.
+
+**Result:** `apps/hub/src/mcpRegistry.ts`, `apps/hub/src/mcpGateway.ts`, `apps/hub/src/access.ts`, `apps/hub/src/staff.ts`, `apps/hub/src/server.ts`, `apps/hub/test/p1-gateway-warm.test.ts`. Shipped.
+
+### IDEA-026 — Semi-autonomous control plane: SQLite Task DAG, Inbox, and soft 75% reserve with graceful wrap-up
+
+**Recorded:** 2026-12-03 · **Status:** Shipped
+**Relationship:** Original contribution (Mike + Claude Code `HANDOFF.md` + Antigravity)
+
+**Sources and contributors:** Mike ("yes about 75% is about right to stop, but with some wiggle room, should wrap up tasks and leave a handoff at around that point which might make it go over"), Claude Code (`HANDOFF.md` Inbox idea), Antigravity (2026-12-03).
+
+**Problem:** The markdown kanban board went unused (0/20 cards reached Done), `depends_on` was prose-only, `launchQueued()` had zero concurrency caps or circuit breakers, `capacity_paused` was never emitted, and running autonomous background tasks to 100% plan usage risked starving interactive work or killing agents mid-edit.
+
+**Decision and reasoning:** Separate the human surface (3-bucket Inbox: `GET /api/inbox` — *Needs you / Running / Done*) from an executable SQLite task DAG (`tasks` + `task_deps`, `apps/hub/src/tasks.ts`) driven deterministically in `hub.tick()`. Add configurable concurrency caps (`maxGlobalConcurrent`, `maxPerWorker`, `maxPerProject`), per-attempt token and wall-clock circuit breakers, `capacity_paused` detection and auto-resume, and a **soft 75% background reserve**: at `>= 75%`, new background launches pause (interactive work still runs below 100%), while active background threads receive a single `mode: "steer"` wrap-up nudge to finish their current logical step, save/commit, and write a handoff instead of being hard-killed.
+
+**Tradeoffs:** Allowing active tasks to wrap up cleanly means usage may drift slightly above 75% before stopping—explicitly accepted by Mike to avoid half-finished work and wasted restart tokens.
+
+**Result:** `apps/hub/src/tasks.ts`, `apps/hub/src/hub.ts`, `apps/hub/src/t3Worker.ts`, `apps/hub/src/desk.ts`, `apps/hub/src/server.ts`, `kits/guardrails/kit.yaml`, `apps/hub/test/p2-autonomy-reserve.test.ts`. Shipped.
+
+### IDEA-027 — Multi-department architecture and domain packs (Game Studio, Marketing, Core)
+
+**Recorded:** 2026-12-03 · **Status:** Shipped
+**Relationship:** Original contribution (Mike's multi-department vision + Antigravity)
+
+**Sources and contributors:** Mike (vision: game studio, marketing agency, and additional departments running semi-independently), Antigravity (2026-12-03).
+
+**Problem:** Studio previously hardcoded a single game-studio model: `game.*` manifest fields, global `roles/<role>/feedback.md` leaking across projects/domains, project-only integration locks without worker scoping, and git-commit-only deliverable/review assumptions.
+
+**Decision and reasoning:** Add a first-class `Department` model (`apps/hub/src/departments.ts`, `departments` SQLite table, `/api/departments`) with per-department pack, autonomy level, token budget, and default MCPs. Add lean core roles (`roles/worker`, `roles/researcher`, `kits/guardrails-read`) and discoverable domain packs (`packs/marketing/` with `growth-marketer`, `content-strategist`, `campaign-brief`, `seo-audit`), generalize `packages/kits/src/schema.ts` with `ui`/`domain`/`tags` while staying backward-compatible with `game`, isolate feedback under `departments/<dept>/roles/<role>/feedback.md`, scope integration locks by `(worker, project)`, and support non-git deliverable types (`vault_doc`, `external_artifact`).
+
+**Tradeoffs:** Legacy `game.*` fields remain parsed for backward compatibility with existing built-in roles and tests; UI floor-per-department visual polish remains incremental.
+
+**Result:** `apps/hub/src/departments.ts`, `packages/kits/src/schema.ts`, `roles/worker/*`, `roles/researcher/*`, `kits/guardrails-read/*`, `packs/marketing/**`, `apps/hub/src/workflow.ts`, `apps/hub/test/p3-departments-packs.test.ts`. Shipped.
+
+### IDEA-028 — Command Code via stock T3 Local ACP (two instances) and per-role model routing
+
+**Recorded:** 2026-12-04 · **Status:** Shipped
+**Relationship:** Dependency integration and original contribution (Mike + Antigravity)
+
+**Sources and contributors:** Mike (goal: add Command Code with two separate instances—main `cmdc` account plus a temporary API account to burn down first—default coding work to DeepSeek V4.1 Flash, avoid Kimi's token burn, and assign models per role in Studio), [Command Code](https://commandcode.ai) (`cmdc acp`, v1.94.0), [T3 Code](https://github.com/pingdotgg/t3code) (stock `0.1.13` `acpRegistry` local command driver), Antigravity (2026-12-04).
+
+**Problem:** Adding Command Code by forking T3 Code would violate Studio's "stock T3 underneath" principle (IDEA-003). Studio also hardcoded three 1:1 runtimes (`claude`, `codex`, `opencode`), truncated T3 provider models to `orchestrator_capabilities`'s 8-model slice, and had no UI or settings-level way to route roles to specific provider instances and models without editing role YAMLs.
+
+**Decision and reasoning:** Configure `commandcode` (main `cmdc` account) and `commandcode-api` (separate temporary API account) in stock T3 `~/.t3/userdata/settings.json` using T3's built-in `acpRegistry` local command driver (`node.exe ...command-code/dist/index.mjs --no-auto-update acp`). In Studio, register both `commandcode` and `commandcode-api` as first-class harnesses with a shared Command Code loadout compiler (`.commandcode/AGENTS.md`, `.commandcode/skills/`, `.mcp.json`, `.commandcode/settings.local.json`), read full model catalogs from T3 `server.getConfig` (filtering disabled providers), prioritize `deepseek/deepseek-v4.1-flash` while avoiding `/kimi/i` in tier resolution, and persist per-role `{ provider, model, effort }` overrides in `STUDIO_HOME/settings.json` exposed via `/api/routing` and a **Model routing by role** panel in the Jobs tab.
+
+**Tradeoffs:** Rejected forking T3 Code to add a custom first-party driver—T3's generic local ACP driver avoids maintaining a fork, though ACP instances do not expose T3's built-in subscription usage meters. Separate credentials for `commandcode-api` are configured in T3's per-instance environment (`COMMAND_CODE_API_KEY`) so secrets stay out of Studio's repository and config.
+
+**Result:** `packages/kits/src/schema.ts`, `packages/kits/src/compile.ts`, `apps/hub/src/tiers.ts`, `apps/hub/src/access.ts`, `apps/hub/src/hub.ts`, `apps/hub/src/desk.ts`, `apps/hub/src/mcp.ts`, `apps/hub/src/server.ts`, `apps/web/index.html`, `apps/web/app.js`, `apps/web/chat.js`, `apps/web/hire.js`, `apps/web/style.css`, `packages/kits/test/kits.test.ts`, `apps/hub/test/commandcode.test.ts`. Shipped.
 
 ## Conversation sources
 
@@ -611,6 +696,58 @@ The initial record used Mike's recollection and checked repository evidence. The
 review added what the transcripts above show. Other references in the plan or nearby
 inspiration folders may have been considered; their presence alone does not prove they
 contributed an adopted idea.
+
+### IDEA-029 — Watch existing bot sessions and intervene from the office
+
+**Recorded:** 2026-12-15 · **Status:** Proposed, undecided · **Relationship:** Extends IDEA-001 and IDEA-018
+
+**Sources and contributors:** Mike, this conversation on 2026-12-15. Codex proposed
+the interaction and implementation sequence in the [Studio audit](STUDIO-AUDIT.md).
+Mike named Muse, Grokbot, Orca and Codex app as possible sources. Exact integration
+addresses are unknown. No external code or assets were used.
+
+**Problem:** Mike wants Studio to be “mostly a visualizer for bots that are running”
+while retaining direct chat, instructions and resource orchestration.
+
+**Decision and reasoning:** Open for discussion. Codex recommends discovering existing
+sessions first, making replies target a specific conversation, and keeping scheduling
+and resource control opt-in. Continuing to center the office on Studio launches would
+leave work started elsewhere invisible.
+
+**Tradeoffs:** Sources may support observation alone. The office needs to show stale
+data and unavailable actions clearly. No connector or visual redesign has shipped
+as part of this proposal.
+
+**Updates:** 2026-12-15 · Mike accepted the direction in the follow-up to this
+review. Implemented in the working tree with [project watches](../apps/hub/src/watch.ts),
+[the inspector](../apps/web/app.js), [room changes](../apps/web/office3d.js) and
+[seat-independent alerts](../packages/sim/src/index.ts). Codex chose explicit
+per-project watching so unrelated conversations stay out of the office. The second
+input is a read-only status file. Named framework adapters and department-specific
+rooms remain planned. See [Live office](LIVE-OFFICE.md).
+
+### IDEA-030 — Give specialist tools to individual workers
+
+**Recorded:** 2026-12-15 · **Status:** Implemented in the working tree · **Relationship:** Extends IDEA-025
+
+**Sources and contributors:** Mike's follow-up on 2026-12-15 proposed a large
+library and a Blender modeler whose MCP and skills other workers would not load.
+Codex implemented the [role](../roles/blender-artist/role.yaml), [kit](../kits/blender/kit.yaml)
+and original modeling skill. The locally installed Blender MCP is a runtime dependency.
+Its upstream address and author are unknown. No third-party skill or server code was copied.
+
+**Decision and reasoning:** Keep the library in Studio. Select skills and registry
+names per worker, check the kit snapshot on delivery and use an attempt-specific
+gateway client. Show delivery and gateway contact separately so the user can
+distinguish requested, written and contacted tools. A shared global installation
+alone would expose specialist tools to general workers.
+
+**Tradeoffs:** Existing harness configuration is independent. Local overrides reduce
+inheritance where supported. Stronger isolation needs separate worker environments.
+The [guide](LIVE-OFFICE.md) links vendor references and describes limits.
+
+**Result:** [Compiler](../packages/kits/src/compile.ts), [gateway](../apps/hub/src/mcpGateway.ts),
+[staff library](../apps/hub/src/staff.ts) and [integration tests](../apps/hub/test/specialists.test.ts).
 
 ## Template for new entries
 

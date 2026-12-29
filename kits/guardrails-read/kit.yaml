@@ -1,0 +1,28 @@
+name: guardrails-read
+version: "0.1"
+title: Read-Only Guardrails
+description: Allows safe read/inspection and test commands without prompts while blocking writes, destructive commands, and secret files.
+rules: rules.md
+domain: core
+permissions:
+  allow:
+    - "Bash(git status*)"
+    - "Bash(git diff*)"
+    - "Bash(git log*)"
+    - "Bash(git show*)"
+    - "Bash(git rev-parse*)"
+    - "Bash(rg *)"
+    - "Bash(grep *)"
+    - "Bash(ls*)"
+    - "Bash(wc *)"
+    - "Bash(Get-ChildItem*)"
+    - "Bash(Get-Content*)"
+    - "Bash(Select-String*)"
+  deny:
+    - "Read(**/.env*)"
+    - "Edit(**/.env*)"
+    - "Bash(rm -rf *)"
+    - "Bash(Remove-Item*-Recurse*-Force*)"
+    - "Bash(git push*)"
+ui: { widget: shield }
+game: { widget: shield }

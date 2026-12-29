@@ -11,6 +11,7 @@ import { openDb } from "./db.ts";
 import { Hub } from "./hub.ts";
 import { Desk } from "./desk.ts";
 import { handleMcp, mcpToken } from "./mcp.ts";
+import { handleGatewayMcp } from "./mcpGateway.ts";
 import { readNotifyConfig } from "./notify.ts";
 import { Vault } from "./vault.ts";
 import { checkUpdate, startUpdate, updateLog, updateScheduled, scheduleUpdate, cancelScheduledUpdate, updateRunning, recordUpdateError } from "./updates.ts";
@@ -26,7 +27,8 @@ const TICK_MS = 3_000;
 const vault = new Vault(process.env.STUDIO_VAULT ?? join(STUDIO_HOME, "vault"));
 await vault.init();
 const notify = await readNotifyConfig(STUDIO_HOME);
-const hub = new Hub(openDb(join(STUDIO_HOME, "hub.db")), { roles: join(ROOT, "roles"), kits: join(ROOT, "kits"), home: STUDIO_HOME }, vault, notify);
+const hub = new Hub(openDb(join(STUDIO_HOME, "hub.db")), { roles: join(ROOT, "roles"), kits: join(ROOT, "kits"), packs: join(ROOT, "packs"), home: STUDIO_HOME }, vault, notify);
+hub.gatewayBaseUrl = process.env.STUDIO_GATEWAY_URL ?? `http://${HOST === "0.0.0.0" ? "127.0.0.1" : HOST}:${PORT}`;
 console.log(notify ? `Notifications: ${notify.url}` : "Notifications: off (no notify.json)");
 await hub.loadWorkers();
 hub.launchesPaused = await updateScheduled(STUDIO_HOME);
@@ -34,6 +36,12 @@ await hub.tick().catch((e) => console.error("startup reconcile failed:", e));
 
 const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unknown>> = {
   "GET /api/state": () => hub.state(),
+  "POST /api/sessions/(watch-[a-f0-9]+)/steer": (b, m) => hub.watch.steer(m[1]!, w => hub.t3(w), b.message),
+  "POST /api/attempts/([\\w-]+)/steer": (b, m) => hub.steerAttempt(m[1]!, b.message),
+  "POST /api/watch": async b => hub.watchProject(b.worker, b.project, b.enabled),
+  "GET /api/sessions/(watch-[a-f0-9]+)": (_, m) => hub.observedDetail(m[1]!),
+  "POST /api/sessions/(watch-[a-f0-9]+)/respond": (b, m) => hub.answerObserved(m[1]!, b.requestId, b.decision),
+  "POST /api/sessions/(watch-[a-f0-9]+)/send": (b, m) => hub.watch.detail(m[1]!, w => hub.t3(w), b.message ?? ""),
   "GET /api/update": async () => ({ ...await checkUpdate(ROOT), scheduled: await updateScheduled(STUDIO_HOME), running: updateRunning() }),
   "POST /api/update": async (b) => {
     if (b.when === "idle") {
@@ -77,10 +85,17 @@ const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unk
   "POST /api/chats/([\\w-]+)/stop": (_, m) => desk.interrupt(m[1]!),
   "POST /api/projects": (b) => hub.createProject(b.worker, b.title, b.workspaceRoot || undefined),
   "POST /api/jobs": (b) => hub.startJob(b),
+  "POST /api/dispatch": (b) => hub.quickDispatch(b),
+  "GET /api/tokens/summary": async () => hub.tokenSummary(),
   "POST /api/preview": (b) => hub.preview(b),
   // Opening a finished agent's work in Studio counts as having looked at it.
   "GET /api/attempts/([\\w-]+)": (_, m) => hub.attempt(m[1]!, { seen: true }),
   "POST /api/attempts/([\\w-]+)/restart": (b, m) => hub.restart(m[1]!, b.note || undefined),
+  "POST /api/attempts/([\\w-]+)/continue": (b, m) => hub.continueAttempt(m[1]!, b.message, { mcps: b.mcps, allowTools: b.allowTools, denyTools: b.denyTools }),
+  "POST /api/attempts/([\\w-]+)/handoff-fresh": (b, m) => hub.handoffFresh(m[1]!, b.brief, { mcps: b.mcps, kits: b.kits, title: b.title }),
+  "POST /api/attempts/([\\w-]+)/mcps": async (b, m) => ({ mcps: (await hub.grantMcps(m[1]!, b.mcps ?? [], { allowTools: b.allowTools, denyTools: b.denyTools, approvalTools: b.approvalTools })).mcps }),
+  "GET /api/mcps": async () => Object.entries(await hub.mcpRegistry()).map(([name, { type, description, risk }]) => ({ name, type, description, risk })),
+  "POST /api/mcps": async (b) => { await hub.registerMcp(b.name, b.entry); return { name: b.name }; },
   "GET /api/usage": () => hub.usage(),
   "POST /api/usage/refresh": () => hub.refreshUsage(),
   "POST /api/attempts/([\\w-]+)/cancel": (_, m) => hub.cancel(m[1]!),
@@ -96,6 +111,25 @@ const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unk
   "POST /api/cards/([\\w-]+)": (b, m) => hub.workflow.updateCard(m[1]!, b),
   "POST /api/cards/([\\w-]+)/start": (b, m) => hub.workflow.startCard(m[1]!, b),
   "POST /api/cards/([\\w-]+)/discard": (_, m) => hub.workflow.discardCard(m[1]!),
+  "GET /api/inbox": async () => hub.tasks.inbox(),
+  "GET /api/tasks": async () => hub.tasks.list(),
+  "POST /api/tasks": async (b) => hub.tasks.create(b),
+  "POST /api/tasks/([\\w-]+)": async (b, m) => hub.tasks.update(m[1]!, b),
+  "GET /api/policy": async () => hub.policy,
+  "POST /api/policy": async (b) => Object.assign(hub.policy, b),
+  "GET /api/routing": async () => hub.roleRouting,
+  "POST /api/routing": async (b) => {
+    if (b && typeof b.role === "string") {
+      return hub.setRoleRouting({ [b.role]: b.clear ? null : { provider: b.provider || undefined, model: b.model || undefined, effort: b.effort || undefined } });
+    }
+    return hub.setRoleRouting(b?.roleRouting ?? b ?? {});
+  },
+  "GET /api/departments": async () => hub.departments.list(),
+  "POST /api/departments": async (b) => hub.departments.upsert(b),
+  "DELETE /api/departments/([\\w-]+)": async (_, m) => {
+    hub.departments.remove(m[1]!);
+    return { ok: true };
+  },
 };
 
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -116,6 +150,16 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     try {
       const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
       return await handleMcp(hub, tokens, req, res, body);
+    } catch (e) {
+      if (!res.headersSent) json(res, 400, { error: (e as Error).message });
+      return;
+    }
+  }
+  const gwMatch = url.pathname.match(/^\/mcp\/gw\/([\w-]+)$/);
+  if (gwMatch) {
+    try {
+      const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
+      return await handleGatewayMcp(hub.db, () => hub.mcpRegistry(), hub.mcpPool, gwMatch[1]!, req, res, body);
     } catch (e) {
       if (!res.headersSent) json(res, 400, { error: (e as Error).message });
       return;
@@ -154,9 +198,25 @@ function json(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
 }
 
-createServer((req, res) => void handle(req, res)).listen(PORT, HOST, () => {
+const server = createServer((req, res) => void handle(req, res)).listen(PORT, HOST, () => {
   console.log(`Studio hub on http://${HOST}:${PORT}`);
 });
+
+let shuttingDown = false;
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Studio hub shutting down (${signal})...`);
+  server.close();
+  void hub.mcpPool.closeAll().finally(() => {
+    try {
+      hub.db.close();
+    } catch {}
+    process.exit(0);
+  });
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 let ticking = false;
 setInterval(() => {

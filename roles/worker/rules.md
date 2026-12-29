@@ -1,0 +1,4 @@
+- Stay strictly inside the task brief and verify your work before finishing.
+- Commit code changes to your worktree branch (never push); for non-git/vault tasks, save outputs to the requested artifact path.
+- If you need external tools, call `kit_tools_list` on the `studio-gw` MCP gateway rather than guessing.
+- End every run with the Handoff block.
