@@ -71,6 +71,17 @@ export class T3Worker {
     return T3Worker.connect(name);
   }
 
+  private argCache?: Promise<Map<string, Set<string>>>;
+
+  /** Whether this T3 tool takes an argument (newer T3s add some). Asked once per connection. */
+  async takesArg(tool: string, arg: string): Promise<boolean> {
+    this.argCache ??= this.listTools().then(
+      (tools) => new Map(tools.map((t) => [t.name, new Set(Object.keys((t.inputSchema as { properties?: object })?.properties ?? {}))])),
+    );
+    const cache = await this.argCache.catch(() => ((this.argCache = undefined), new Map<string, Set<string>>()));
+    return cache.get(tool)?.has(arg) ?? false;
+  }
+
   async listTools() {
     return (await this.client.listTools()).tools;
   }

@@ -181,6 +181,9 @@ export function openDb(path = ":memory:"): DatabaseSync {
       max_retries INTEGER NOT NULL DEFAULT 2,
       job_id TEXT REFERENCES jobs(id),
       attempt_id TEXT REFERENCES attempts(id),
+      placement TEXT NOT NULL DEFAULT 'fixed',
+      created_by TEXT NOT NULL DEFAULT 'you',
+      result TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -297,5 +300,13 @@ function migrate(db: DatabaseSync) {
     if (!jobColumns.has(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} TEXT`);
   }
   if (!jobColumns.has("department")) db.exec("ALTER TABLE jobs ADD COLUMN department TEXT NOT NULL DEFAULT 'general'");
+  const taskColumns = new Set((db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name));
+  for (const [col, def] of [
+    ["placement", "TEXT NOT NULL DEFAULT 'fixed'"],
+    ["created_by", "TEXT NOT NULL DEFAULT 'you'"],
+    ["result", "TEXT"],
+  ] as const) {
+    if (!taskColumns.has(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${def}`);
+  }
   if (!jobColumns.has("deliverable_type")) db.exec("ALTER TABLE jobs ADD COLUMN deliverable_type TEXT NOT NULL DEFAULT 'git_branch'");
 }

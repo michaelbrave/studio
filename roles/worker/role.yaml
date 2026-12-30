@@ -19,6 +19,4 @@ memory:
   write: ["projects/{project}/inbox/"]
 ui:
   color: "#4a8fe7"
-game:
-  points: [tech, polish]
-  categories: [general]
+ratings: [general]

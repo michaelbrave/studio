@@ -39,3 +39,11 @@ Routine fixes, refactors, and dependency bumps do not need entries.
   or shipped.
 - If you cannot tell whether something warrants an entry, add a short one or mention it in
   your final summary so the user can decide.
+
+# What counts as shipped
+
+Studio's goals: run agents anywhere and see them in one place, start and orchestrate work across
+machines, and equip each kind of work with the right tools and models. A feature isn't shipped
+until it can be reached from the UI or a Studio Manager tool (apps/hub/src/mcp.ts), and its
+docs/IDEAS.md entry says which of those goals it serves. If it serves none, propose cutting it.
+Plans and status live in [docs/ROADMAP.md](docs/ROADMAP.md); keep it short and current.

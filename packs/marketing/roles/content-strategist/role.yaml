@@ -19,6 +19,4 @@ memory:
   write: ["projects/{project}/inbox/"]
 ui:
   color: "#d35400"
-game:
-  points: [polish]
-  categories: [copywriting]
+ratings: [copywriting]

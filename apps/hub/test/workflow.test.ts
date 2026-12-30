@@ -4,7 +4,6 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { parseCard, serializeCard, type Card } from "../src/board.ts";
 import { openDb, type Job } from "../src/db.ts";
 import { Hub } from "../src/hub.ts";
 import { Vault } from "../src/vault.ts";
@@ -15,7 +14,7 @@ const ROOT = join(import.meta.dirname, "../../..");
 async function setup() {
   const vault = new Vault(join(mkdtempSync(join(tmpdir(), "studio-vault-")), "vault"));
   await vault.init();
-  const hub = new Hub(openDb(), { roles: join(ROOT, "roles"), kits: join(ROOT, "kits") }, vault);
+  const hub = new Hub(openDb(), { roles: join(ROOT, "roles"), kits: join(ROOT, "kits"), packs: join(ROOT, "packs") }, vault);
   hub.dispatcher["workers"]["local"] = {} as never; // createAttempt only checks the worker is known
   const finished = (kind: Job["kind"], role: string, extra: Partial<Job> = {}) => {
     const jobId = hub.dispatcher.createJob({ project: "p1", title: `${kind} job`, brief: "do it", kind, ...extra });
@@ -26,23 +25,7 @@ async function setup() {
   return { hub, vault, finished };
 }
 
-test("a card survives a round trip through its markdown file", () => {
-  const card: Card = {
-    id: "card-1",
-    title: "Design the jump",
-    column: "ready",
-    project: "local/p1",
-    role: "game-designer",
-    priority: "high",
-    jobs: ["job_1"],
-    createdBy: "you",
-    created: "2026-10-28T00:00:00.000Z",
-    body: "Write it.\n\nAcceptance criteria:\n- exists",
-  };
-  assert.deepEqual(parseCard(serializeCard(card)), card);
-});
-
-test("a producer's plan becomes proposed cards; unknown roles are left unassigned", async () => {
+test("a producer's plan becomes proposed tasks, linked by depends_on; unknown roles go to the general worker", async () => {
   const { hub, finished } = await setup();
   const { attemptId, job } = finished("planning", "producer");
   const plan = [
@@ -52,17 +35,23 @@ test("a producer's plan becomes proposed cards; unknown roles are left unassigne
     "  description: Write it.",
     "- title: Paint the sky",
     "  role: sky-painter",
+    "  depends_on: [Design the jump]",
     "```",
     "## Handoff",
     "Status: done",
   ].join("\n");
   await hub.workflow.onResult(hub.dispatcher.get(attemptId), job(), { status: "done" }, plan);
-  const cards = await hub.workflow.board.list();
-  assert.deepEqual(cards.map((c) => [c.title, c.column, c.role]), [
+  const tasks = hub.tasks.list();
+  assert.deepEqual(tasks.map((t) => [t.title, t.status, t.role]), [
     ["Design the jump", "proposed", "game-designer"],
-    ["Paint the sky", "proposed", ""],
+    ["Paint the sky", "proposed", "worker"],
   ]);
-  assert.equal(cards[0]!.project, "local/p1");
+  assert.equal(`${tasks[0]!.worker}/${tasks[0]!.project}`, "local/p1");
+  assert.deepEqual(tasks[1]!.depends_on, [tasks[0]!.id]);
+  // Approving both: the first can start, the second waits for it.
+  hub.tasks.approve(tasks[0]!.id);
+  hub.tasks.approve(tasks[1]!.id);
+  assert.deepEqual(hub.tasks.list().map((t) => t.status), ["ready", "backlog"]);
 });
 
 test("a merged integration marks its job integrated; any other outcome does not", async () => {
@@ -101,22 +90,6 @@ test("job notes and rating feedback reach the next agent's memory brief", async 
   // The vault is a git repo and the hub commits what changed.
   await vault.commit();
   assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: vault.dir, encoding: "utf8" }), "");
-});
-
-test("the board follows its card's latest job", async () => {
-  const { hub, finished } = await setup();
-  const card = await hub.workflow.createCard({ project: "local/p1", title: "Add clamp", role: "engineer" });
-  const { jobId, attemptId } = finished("work", "engineer");
-  await hub.workflow.linkCard(card.id, jobId);
-  await hub.workflow.tick();
-  assert.equal((await hub.workflow.board.get(card.id)).column, "review");
-  hub.workflow.reject(jobId, "wrong approach");
-  await hub.workflow.tick();
-  assert.equal((await hub.workflow.board.get(card.id)).column, "ready");
-  hub.db.prepare("UPDATE attempts SET state = 'failed' WHERE id = ?").run(attemptId);
-  hub.db.prepare("UPDATE jobs SET milestone = NULL WHERE id = ?").run(jobId);
-  await hub.workflow.tick();
-  assert.equal((await hub.workflow.board.get(card.id)).column, "blocked");
 });
 
 test("leaderboard averages are pulled towards the category mean until there are enough ratings", async () => {

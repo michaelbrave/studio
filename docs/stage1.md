@@ -1,5 +1,7 @@
 # Stage 1: complete work loop (plain UI)
 
+> **History.** A record of this build stage. Current plans are in [ROADMAP.md](ROADMAP.md).
+
 Exit (PLAN.md §11): a real change runs on a selected worker and becomes a reviewed, integrated
 result, with its execution, artifact, feedback, and recovery history retained.
 

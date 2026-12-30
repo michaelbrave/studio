@@ -15,7 +15,7 @@ function input(jobs: SceneInput["jobs"], over: Partial<SceneInput> = {}): SceneI
     ],
     kits: [{ name: "guardrails", title: "Guardrails", widget: "shield" }],
     harnesses: { claude: { label: "Claude Code", vendor: "Anthropic", color: "#D97757" } },
-    cards: [],
+    tasks: [],
     activity: {},
     ...over,
     jobs,
@@ -146,16 +146,17 @@ test("a cross-check says what it found, not that it waits for your review, and l
   assert.deepEqual(buildScene(input([later])).agents, []);
 });
 
-test("cards are pinned to the wall by column", () => {
+test("tasks are pinned to the wall by column", () => {
   const scene = buildScene(
     input([], {
-      cards: [
-        { id: "c1", title: "A", column: "doing", role: "engineer", project: "local/p" },
-        { id: "c2", title: "B", column: "backlog", role: "", project: "local/p" },
+      tasks: [
+        { id: "t1", title: "A", status: "running", role: "engineer", project: "local/p" },
+        { id: "t2", title: "B", status: "backlog", role: "", project: "local/p" },
+        { id: "t3", title: "C", status: "needs_you", role: "", project: "local/p" },
       ],
     }),
   );
-  assert.deepEqual(Object.keys(scene.wall).sort(), ["backlog", "doing"]);
+  assert.deepEqual(Object.keys(scene.wall).sort(), ["backlog", "doing", "review"]);
 });
 
 test("a working agent shows its latest activity line; other states show none", () => {

@@ -2,11 +2,13 @@
 // bash, bin/studio.cmd for Windows) find a new enough Node and run this file.
 
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createSocket } from "node:dgram";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { accessKey, readSettings, type HubSettings } from "../apps/hub/src/access.ts";
+import { COMMANDCODE_INSTANCE, commandCodeEntry, commandCodeInstance, commandCodeProblems, type AcpInstance } from "../apps/hub/src/commandcode.ts";
+import { latestT3, newerVersion, readT3State, writeT3State } from "../apps/hub/src/updates.ts";
 
 const WIN = process.platform === "win32";
 const MAC = process.platform === "darwin";
@@ -23,6 +25,9 @@ const NODE_MIN = "22.18.0";
 const T3_PIN = readFileSync(join(STUDIO_DIR, "T3_VERSION"), "utf8").trim();
 const TASK = "Studio"; // Windows scheduled task
 const RUN_FILE = join(STATE_DIR, "run.json");
+// While `studio update` swaps T3 versions it stops T3 on purpose; this file tells the running
+// `studio` not to start it again until the swap is done.
+const T3_HOLD = join(STATE_DIR, "t3-hold");
 const SETTINGS = await readSettings(STUDIO_HOME);
 // One machine is the main: it runs the hub, which holds the jobs, vault and worker sign-ins.
 // Every other machine is support (`studio join`): it runs only T3, as a worker for the main, and
@@ -62,7 +67,13 @@ const HELP = `studio: run Studio on this machine. T3 Code (the local worker) run
   studio pair <name> <address> <code>   add another machine's T3 as a worker
   studio doctor          check Node, T3, agent CLIs, ports and pairing
   studio repair-local    start local T3 if needed and repair Studio's pairing
-  studio update          pull the latest Studio, reinstall packages, restart
+  studio update          pull the latest Studio (if this checkout has no local changes) and move
+                         T3 to its newest release, rolling back if Studio's check fails
+                         (--t3-only, --t3 <version>, --force to retry a version that failed)
+  studio autoupdate on|off  update by itself every 6 hours, once agents are idle (on by default)
+  studio commandcode setup   let T3 run Command Code (cmdc) on this machine (also: status)
+  studio hooks install   show this machine's Claude Code sessions in Studio (also: remove, status)
+  studio report <event> --source <name> --id <session> --project <name>   report another tool's session
   studio open            open Studio in the browser
   studio test            run the test suite and the type check
 
@@ -97,9 +108,18 @@ async function up(url: string): Promise<boolean> {
   }
 }
 
+/** Answering and ready: T3 answers 503 while it starts up or migrates its database. */
+async function ready(url: string): Promise<boolean> {
+  try {
+    return (await fetch(url, { signal: AbortSignal.timeout(2000) })).status < 500;
+  } catch {
+    return false;
+  }
+}
+
 async function waitFor(url: string, seconds: number): Promise<boolean> {
   for (let i = 0; i < seconds * 4; i++) {
-    if (await up(url)) return true;
+    if (await ready(url)) return true;
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -164,6 +184,14 @@ function writeSettings(s: HubSettings) {
 /** Sign the hub in to the T3 on this machine as worker "local", once. We're on the same machine
  *  as T3, so we can mint the pairing code ourselves instead of asking you to copy one. */
 async function pairLocal() {
+  try {
+    await pairLocalOrThrow();
+  } catch (e) {
+    die((e as Error).message);
+  }
+}
+
+async function pairLocalOrThrow() {
   if (existsSync(join(STUDIO_HOME, "workers", "local.json"))) {
     const { T3Worker } = await import("@studio/t3-bridge");
     try {
@@ -182,7 +210,7 @@ async function pairLocal() {
     const out = execFileSync(t3(), ["auth", "pairing", "create", "--json", "--ttl", "5m", "--label", "Studio hub (local)"], { encoding: "utf8" });
     code = (JSON.parse(out) as { credential: string }).credential;
   } catch (e) {
-    die(`couldn't create a pairing code with 't3 auth pairing create': ${(e as Error).message}`);
+    throw new Error(`couldn't create a pairing code with 't3 auth pairing create': ${(e as Error).message}`);
   }
   const { T3Worker } = await import("@studio/t3-bridge");
   try {
@@ -190,7 +218,7 @@ async function pairLocal() {
     say(`signed in to local; ${(await worker.listTools()).length} tools available`);
     await worker.close();
   } catch (e) {
-    die(`pairing with the local T3 failed: ${(e as Error).message}`);
+    throw new Error(`pairing with the local T3 failed: ${(e as Error).message}`);
   }
 }
 
@@ -199,6 +227,8 @@ async function pairLocal() {
 interface RunRecord {
   supervisor: number;
   children: number[];
+  /** The T3 this `studio` started, if it started one (not one that was already running). */
+  t3?: number;
 }
 
 function readRun(): RunRecord | undefined {
@@ -244,14 +274,17 @@ async function run(flags: string[]) {
       windowsHide: true,
     });
     children.push(ownT3);
+    ownT3Pid = ownT3.pid;
     writeRun(children);
   };
   if (await up(T3_URL)) {
     say(dim(`T3 is already running on ${T3_URL} (if it stops, Studio starts its own)`));
+    if (!(await waitFor(T3_URL, 180))) say(yellow("T3 answers but isn't ready yet; carrying on."));
   } else {
     say(`Starting T3 on ${T3_URL} ${dim(`(log: ${t3Log})`)}`);
     startT3();
-    if (!(await waitFor(T3_URL, 60))) {
+    // A new T3 version migrates its database on first start, which can take a while.
+    if (!(await waitFor(T3_URL, 180))) {
       console.error(red(`T3 didn't start; see ${t3Log}`));
       stopAll(1);
     }
@@ -262,7 +295,7 @@ async function run(flags: string[]) {
   let backoff = 0;
   let nextTry = 0;
   const watchT3 = async () => {
-    if (Date.now() < nextTry || (await up(T3_URL))) return;
+    if (Date.now() < nextTry || t3Held() || (await up(T3_URL))) return;
     const alive = ownT3 !== null && (ownT3 as ChildProcess).exitCode === null;
     if (alive) return; // ours is still starting up
     say(yellow(`T3 stopped answering on ${T3_URL}; starting it again ${dim(`(log: ${t3Log})`)}`));
@@ -303,9 +336,10 @@ async function run(flags: string[]) {
   if (browser) openBrowser();
 }
 
+let ownT3Pid: number | undefined;
 function writeRun(children: ChildProcess[]) {
   const pids = children.map((ch) => ch.pid).filter((p): p is number => p !== undefined);
-  writeFileSync(RUN_FILE, JSON.stringify({ supervisor: process.pid, children: pids } satisfies RunRecord));
+  writeFileSync(RUN_FILE, JSON.stringify({ supervisor: process.pid, children: pids, t3: ownT3Pid } satisfies RunRecord));
 }
 
 async function showMain(browser: boolean) {
@@ -641,8 +675,13 @@ async function doctor() {
   else fail("packages missing (npm ci)");
   const v = t3Version();
   if (!v) fail(`T3 not installed (run ${WIN ? "install.ps1" : "install.sh"})`);
-  else if (v !== T3_PIN) warn(`T3 ${v} (Studio is tested with ${T3_PIN})`);
-  else ok(`T3 ${v}`);
+  else {
+    const t3State = await readT3State(STUDIO_HOME);
+    if (v === T3_PIN || v === t3State.verified) ok(`T3 ${v}`);
+    else warn(`T3 ${v} (not checked with Studio yet; 'studio update --t3 ${v}' checks it)`);
+    if (t3State.failed) warn(`T3 ${t3State.failed} failed Studio's check: ${(t3State.problems ?? []).join("; ")}`);
+  }
+  (SETTINGS.autoUpdate === false ? warn : ok)(`auto-update ${SETTINGS.autoUpdate === false ? "off ('studio autoupdate on')" : "on"}`);
   if (which("git")) ok("git");
   else fail("git not found (agents work in git worktrees)");
 
@@ -653,6 +692,11 @@ async function doctor() {
     else warn(`${cli} not installed`);
   }
   if (!any) fail("no agent CLI found: install Claude Code, Codex or OpenCode");
+  if (which("cmdc")) {
+    const problems = commandCodeProblems(t3Settings().providerInstances?.[COMMANDCODE_INSTANCE]);
+    if (!problems.length) ok("cmdc (Command Code, in T3)");
+    else warn(`cmdc installed, but T3 can't run it: ${problems.join("; ")} ('studio commandcode setup')`);
+  }
 
   say(bold("Running"));
   if (await up(T3_URL)) ok(`T3 on ${T3_URL}${T3_HOST === "127.0.0.1" ? "" : " (reachable from your network)"}`);
@@ -782,16 +826,351 @@ function leaveMain() {
   say(`To run a hub here: ${bold("studio")}, or ${bold("studio service on")} to start it at boot.`);
 }
 
-async function update() {
+// ------------------------------------------------------------------ update (Studio and T3)
+
+function git(...args: string[]): string {
+  return execFileSync("git", args, { cwd: STUDIO_DIR, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+/** Pull new Studio commits, but never over local edits or local commits (you may be working here). */
+function updateStudio(): boolean {
   const hasRemote = spawnSync("git", ["remote", "get-url", "origin"], { cwd: STUDIO_DIR, stdio: "ignore" }).status === 0;
-  if (hasRemote) {
-    if (sh("git", ["pull", "--ff-only"]) !== 0) die("git pull failed");
-  } else say(dim("No git remote to pull from; reinstalling packages only."));
-  if (sh("npm", ["ci", "--no-audit", "--no-fund"]) !== 0) die("npm ci failed");
-  if (linuxServiceActive()) (systemctl("restart", ...units()), say("Services restarted."));
-  else if (WIN && winTaskExists() && readRun()) (stop(), ps(`Start-ScheduledTask -TaskName '${TASK}'`), say("Restarted Studio."));
-  else if (await up(URL_)) say(yellow("Restart Studio to use the new version."));
-  say("Studio is up to date.");
+  if (!hasRemote) return say(dim("Studio: no git remote to pull from.")), false;
+  if (git("status", "--porcelain")) return say(dim("Studio: local changes here, so not pulling. Commit or stash them to update Studio.")), false;
+  if (sh("git", ["fetch", "origin"]) !== 0) return say(yellow("Studio: git fetch failed.")), false;
+  let ahead = 0, behind = 0;
+  try {
+    [ahead, behind] = git("rev-list", "--left-right", "--count", "HEAD...@{upstream}").split(/\s+/).map(Number) as [number, number];
+  } catch {
+    return say(dim("Studio: this branch doesn't track origin, so not pulling.")), false;
+  }
+  if (ahead > 0) return say(dim("Studio: this checkout has local commits; update it by hand (git pull --rebase).")), false;
+  if (behind === 0) return say("Studio is up to date."), false;
+  const lockBefore = readFileSync(join(STUDIO_DIR, "package-lock.json"), "utf8");
+  if (sh("git", ["pull", "--ff-only"]) !== 0) die("git pull failed");
+  if (lockBefore !== readFileSync(join(STUDIO_DIR, "package-lock.json"), "utf8") || !existsSync(join(STUDIO_DIR, "node_modules"))) {
+    if (sh("npm", ["ci", "--no-audit", "--no-fund"]) !== 0) die("npm ci failed");
+  }
+  say(green(`Studio updated (${behind} new commit${behind === 1 ? "" : "s"}).`));
+  return true;
+}
+
+/** How this machine's T3 on T3_PORT is run, which decides how to stop and start it. */
+type T3Control = "service" | "studio" | "none" | "foreign";
+function t3Control(running: boolean): T3Control {
+  if (!WIN && !MAC && which("systemctl") && spawnSync("systemctl", ["--user", "is-active", "--quiet", "studio-t3.service"]).status === 0) return "service";
+  const r = readRun();
+  if (r?.t3 !== undefined) {
+    try {
+      process.kill(r.t3, 0);
+      return "studio";
+    } catch {}
+  }
+  return running ? "foreign" : "none";
+}
+
+function t3Held(): boolean {
+  try {
+    return Date.now() - Number(readFileSync(T3_HOLD, "utf8")) < 15 * 60_000; // a stale hold (a crash mid-update) expires
+  } catch {
+    return false;
+  }
+}
+
+async function waitDown(url: string, seconds: number) {
+  for (let i = 0; i < seconds * 4 && (await up(url)); i++) await new Promise((r) => setTimeout(r, 250));
+}
+
+/** Stop T3 for a version swap. Returns how to start it again. */
+async function stopT3(control: T3Control): Promise<() => Promise<ChildProcess | undefined>> {
+  if (control === "service") {
+    systemctl("stop", "studio-t3.service");
+    await waitDown(T3_URL, 30);
+    return async () => (systemctl("start", "studio-t3.service"), undefined);
+  }
+  if (control === "studio") {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(T3_HOLD, String(Date.now()));
+    killTree(readRun()?.t3);
+    await waitDown(T3_URL, 30);
+    // The running `studio` notices T3 is gone and starts the new one within ~10 seconds.
+    return async () => (rmSync(T3_HOLD, { force: true }), undefined);
+  }
+  // Nothing runs T3 here: start one just for the check, and stop it afterwards.
+  return async () => {
+    mkdirSync(STATE_DIR, { recursive: true });
+    const fd = openSync(join(STATE_DIR, "t3.log"), "a");
+    const child = spawn(t3(), ["serve", "--host", "127.0.0.1", "--port", String(T3_PORT), "--no-browser"], { cwd: homedir(), stdio: ["ignore", fd, fd], windowsHide: true });
+    closeSync(fd);
+    return child;
+  };
+}
+
+// T3 keeps its state in SQLite. A newer T3 migrates it on first start, and an older one may not
+// read the result, so a rollback restores the copy taken while T3 was stopped.
+const T3_DATA = join(process.env.T3CODE_HOME ?? join(homedir(), ".t3"), "userdata");
+const T3_BACKUP = join(STATE_DIR, "t3-backup");
+const dbFiles = () => (existsSync(T3_DATA) ? readdirSync(T3_DATA).filter((f) => /^statev\d+\.sqlite(-wal|-shm)?$/.test(f)) : []);
+function backupT3Data() {
+  rmSync(T3_BACKUP, { recursive: true, force: true });
+  mkdirSync(T3_BACKUP, { recursive: true });
+  for (const f of dbFiles()) copyFileSync(join(T3_DATA, f), join(T3_BACKUP, f));
+}
+function restoreT3Data() {
+  for (const f of dbFiles()) rmSync(join(T3_DATA, f), { force: true });
+  for (const f of readdirSync(T3_BACKUP)) copyFileSync(join(T3_BACKUP, f), join(T3_DATA, f));
+}
+
+/** Connect to the local T3 (pairing again if needed) and list what Studio needs that it lacks. */
+async function checkLocalT3(expect: string): Promise<string[]> {
+  if (!(await waitFor(T3_URL, 180))) return [`T3 ${expect} did not start (see ${join(STATE_DIR, "t3.log")})`];
+  if (SUPPORT) {
+    // A support machine has no sign-in of its own; the main checks its workers when it connects.
+    const v = t3Version();
+    return v === expect ? [] : [`t3 --version says ${v ?? "nothing"}, expected ${expect}`];
+  }
+  try {
+    await pairLocalOrThrow();
+    const { T3Worker, compatProblems } = await import("@studio/t3-bridge");
+    const worker = await T3Worker.connect("local");
+    try {
+      const env = await worker.call<{ serverVersion?: string }>("t3_environment_read");
+      if (env.serverVersion !== expect) return [`the T3 answering on ${T3_URL} is ${env.serverVersion}, expected ${expect}`];
+      return await compatProblems(worker);
+    } finally {
+      await worker.close();
+    }
+  } catch (e) {
+    return [(e as Error).message];
+  }
+}
+
+function switchT3(version: string, downgrade = false): boolean {
+  if (sh(t3(), ["update", version, "--yes", ...(downgrade ? ["--allow-downgrade"] : [])], homedir()) !== 0) return false;
+  if (t3Version() === version) return true;
+  // Older updaters (0.1.3) download the release but don't rewrite a launcher written by a newer
+  // installer. The release itself can install itself as the `t3` command.
+  const bin = join(process.env.T3CODE_HOME ?? join(homedir(), ".t3"), "runtime", "versions", version, WIN ? "t3.exe" : "t3");
+  if (existsSync(bin)) sh(bin, ["install"], homedir());
+  return t3Version() === version;
+}
+
+/**
+ * Move this machine's T3 to the newest stable release, check that it still offers everything
+ * Studio uses, and go back to the previous version (and its data) if it doesn't. Returns false
+ * when it had to roll back.
+ */
+async function updateT3(opts: { force?: boolean; version?: string } = {}): Promise<boolean> {
+  const installed = t3Version();
+  if (!installed) die(`T3 isn't installed (run ${WIN ? "install.ps1" : "install.sh"})`);
+  const target = opts.version ?? (await latestT3());
+  if (!target) return say(yellow("T3: couldn't look up the latest release (offline?).")), true;
+  const state = await readT3State(STUDIO_HOME);
+  if (opts.version === installed) {
+    // Check the version already installed, without swapping anything.
+    const control = t3Control(await up(T3_URL));
+    if (control === "foreign") die(`the T3 on ${T3_URL} wasn't started by Studio; stop it first`);
+    const child = control === "none" ? await (await stopT3("none"))() : undefined;
+    const problems = await checkLocalT3(installed);
+    if (child) (killTree(child.pid), await waitDown(T3_URL, 30));
+    if (problems.length) {
+      say(red(`T3 ${installed} doesn't work with Studio:`));
+      for (const p of problems) say(`  - ${p}`);
+      return false;
+    }
+    await writeT3State(STUDIO_HOME, { ...state, verified: installed, ...(state.failed === installed ? { failed: undefined, problems: undefined } : {}) });
+    say(green(`T3 ${installed} works with Studio.`));
+    return true;
+  }
+  if (target === installed || (!opts.version && !newerVersion(target, installed))) {
+    say(`T3 ${installed} is the latest.`);
+    return true;
+  }
+  if (state.failed === target && !opts.force) {
+    say(yellow(`T3 ${target} failed Studio's check here before (${(state.problems ?? []).join("; ")}). Staying on ${installed}.`));
+    say(dim(`  To try it again: studio update --t3-only --force`));
+    return true;
+  }
+  const running = await up(T3_URL);
+  const control = t3Control(running);
+  if (control === "foreign") {
+    say(yellow(`T3 ${target} is out, but the T3 on ${T3_URL} wasn't started by Studio. Stop it (or update it with 't3 update'), then run 'studio update'.`));
+    return true;
+  }
+  say(`${bold(`T3 ${installed} → ${target}`)} ${dim(`(${control === "service" ? "boot service" : control === "studio" ? "run by studio" : "not running"})`)}`);
+  const start = await stopT3(control);
+  backupT3Data();
+  if (!switchT3(target, newerVersion(installed, target))) {
+    await start();
+    die(`'t3 update ${target}' failed; still on T3 ${installed}`);
+  }
+  let child = await start();
+  const problems = await checkLocalT3(target);
+  if (child) (killTree(child.pid), await waitDown(T3_URL, 30));
+  if (!problems.length) {
+    await writeT3State(STUDIO_HOME, { verified: target });
+    say(green(`T3 ${target} works with Studio.`));
+    return true;
+  }
+  say(red(`T3 ${target} doesn't work with Studio:`));
+  for (const p of problems) say(`  - ${p}`);
+  say(`Going back to T3 ${installed}...`);
+  const restart = await stopT3(control === "none" ? "none" : control);
+  restoreT3Data();
+  if (!switchT3(installed, true)) die(`couldn't switch back to T3 ${installed}; run: t3 update ${installed} --allow-downgrade --yes`);
+  child = await restart();
+  if (child) (killTree(child.pid), await waitDown(T3_URL, 30));
+  else if (!(await waitFor(T3_URL, 180))) say(yellow(`T3 ${installed} is slow to come back; check ${join(STATE_DIR, "t3.log")}`));
+  await writeT3State(STUDIO_HOME, { verified: installed, failed: target, problems });
+  say(yellow(`Back on T3 ${installed}. Studio won't try ${target} again on its own; a newer release will be tried when it's out.`));
+  return false;
+}
+
+async function update(args: string[]) {
+  const t3Only = args.includes("--t3-only");
+  const force = args.includes("--force");
+  const versionAt = args.indexOf("--t3");
+  const version = versionAt >= 0 ? (args[versionAt + 1] ?? die("usage: studio update [--t3-only] [--t3 <version>] [--force]")) : undefined;
+  for (const [i, a] of args.entries()) if (!["--t3-only", "--force", "--t3"].includes(a) && args[i - 1] !== "--t3") die(`unknown option: ${a}`);
+  const pulled = t3Only ? false : updateStudio();
+  const t3ok = await updateT3({ force, version });
+  if (pulled) {
+    if (linuxServiceActive()) (systemctl("restart", ...units()), say("Services restarted."));
+    else if (WIN && winTaskExists() && readRun()) (stop(), ps(`Start-ScheduledTask -TaskName '${TASK}'`), say("Restarted Studio."));
+    else if (await up(URL_)) say(yellow("Restart Studio to use the new version (studio restart)."));
+  }
+  if (!t3ok) process.exitCode = 1;
+}
+
+// ------------------------------------------------------------------ Command Code in T3
+
+type T3Settings = Record<string, unknown> & { providerInstances?: Record<string, AcpInstance> };
+const t3SettingsFile = () => join(T3_DATA, "settings.json");
+
+function t3Settings(): T3Settings {
+  try {
+    return JSON.parse(readFileSync(t3SettingsFile(), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function commandcode(sub = "status") {
+  const current = t3Settings().providerInstances?.[COMMANDCODE_INSTANCE];
+  if (sub === "status") {
+    const problems = commandCodeProblems(current);
+    say(problems.length ? yellow(`Command Code: ${problems.join("; ")} ('studio commandcode setup')`) : `Command Code is a T3 provider: ${current!.config!.commandArgs!.join(" ")}`);
+    return;
+  }
+  if (sub !== "setup") die("usage: studio commandcode [setup|status]");
+  if (!which("cmdc")) die("Command Code isn't installed (npm install -g command-code)");
+  const root = execFileSync(WIN ? "npm.cmd" : "npm", ["root", "-g"], { encoding: "utf8", shell: WIN }).trim();
+  const entry = commandCodeEntry(root);
+  if (!existsSync(entry)) die(`can't find Command Code at ${entry}`);
+  const file = t3SettingsFile();
+  const settings = t3Settings();
+  if (existsSync(file)) copyFileSync(file, `${file}.bak`);
+  const instance = commandCodeInstance(process.execPath, entry, current);
+  mkdirSync(T3_DATA, { recursive: true });
+  writeFileSync(file, JSON.stringify({ ...settings, providerInstances: { ...settings.providerInstances, [COMMANDCODE_INSTANCE]: instance } }, null, 2) + "\n");
+  say(`Command Code is set up in T3 ${dim(`(${file}; backup settings.json.bak)`)}`);
+  say(dim("  T3 picks it up by itself; sign in once with 'cmdc login' if you haven't. A second account (commandcode-api) is a copy of this instance with COMMAND_CODE_API_KEY in its environment, set up in T3's settings."));
+}
+
+// ------------------------------------------------------------------ hooks: report work from anywhere
+
+const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE_SETTINGS = join(CLAUDE_DIR, "settings.json");
+const HOOK_SCRIPT = join(STUDIO_DIR, "bin", "studio-hook.mjs");
+/** Claude Code events Studio listens to; PreToolUse shows what a session is doing. */
+const CLAUDE_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "Stop", "SessionEnd"];
+
+/** How Studio's hooks read in settings.json and /hooks, so you know later what they are for. */
+const HOOK_LABEL = "Studio: shows this Claude Code session in the Studio office (remove with 'studio hooks remove')";
+
+type HookEntry = { matcher?: string; hooks: Array<{ type: string; command: string; timeout?: number }> };
+const isOurs = (e: HookEntry) => e.hooks?.some((h) => h.command?.includes("studio-hook.mjs"));
+
+function readClaudeSettings(): Record<string, unknown> & { hooks?: Record<string, HookEntry[]> } {
+  if (!existsSync(CLAUDE_SETTINGS)) return {};
+  try {
+    return JSON.parse(readFileSync(CLAUDE_SETTINGS, "utf8"));
+  } catch (e) {
+    die(`${CLAUDE_SETTINGS} isn't valid JSON (${(e as Error).message}); fix it first`);
+  }
+}
+
+function hooks(sub = "status") {
+  const settings = readClaudeSettings();
+  const all = settings.hooks ?? {};
+  const installed = CLAUDE_EVENTS.filter((ev) => (all[ev] ?? []).some(isOurs));
+  if (sub === "status") {
+    say(installed.length === CLAUDE_EVENTS.length
+      ? `Claude Code sessions on this machine are reported to Studio ${dim(`(${CLAUDE_SETTINGS})`)}`
+      : installed.length ? yellow(`Partly installed (${installed.join(", ")}); run 'studio hooks install'`) : "Claude Code sessions aren't reported yet ('studio hooks install').");
+    if (SUPPORT) say(dim(`  Reports go to the main Studio at ${SETTINGS.main}.`));
+    return;
+  }
+  if (sub !== "install" && sub !== "remove") die("usage: studio hooks [install|remove|status]");
+  if (existsSync(CLAUDE_SETTINGS)) copyFileSync(CLAUDE_SETTINGS, `${CLAUDE_SETTINGS}.bak`);
+  const next: Record<string, HookEntry[]> = {};
+  for (const [ev, entries] of Object.entries(all)) {
+    const kept = entries.filter((e) => !isOurs(e));
+    if (kept.length) next[ev] = kept;
+  }
+  if (sub === "install") {
+    // Hook entries have no description field, so the label is a shell comment on the command.
+    // The node on PATH (a version manager's shim) outlives a Node upgrade; this exact binary may not.
+    const shim = (process.env.PATH ?? "").split(delimiter).filter((d) => /shims/i.test(d)).map((d) => join(d, WIN ? "node.exe" : "node")).find(existsSync);
+    const node = shim ?? which("node") ?? process.execPath;
+    const command = `"${node}" "${HOOK_SCRIPT}" claude # ${HOOK_LABEL}`;
+    for (const ev of CLAUDE_EVENTS) {
+      (next[ev] ??= []).push({ ...(ev === "PreToolUse" ? { matcher: "*" } : {}), hooks: [{ type: "command", command, timeout: 5 }] });
+    }
+  }
+  const out = { ...settings, hooks: next };
+  if (!Object.keys(next).length) delete (out as { hooks?: unknown }).hooks;
+  mkdirSync(CLAUDE_DIR, { recursive: true });
+  writeFileSync(CLAUDE_SETTINGS, JSON.stringify(out, null, 2) + "\n");
+  say(sub === "install"
+    ? `Claude Code sessions on this machine now show in Studio${SUPPORT ? ` (the main, ${SETTINGS.main})` : ""}. New sessions pick it up; running ones after their next restart.`
+    : "Removed Studio's hooks from Claude Code.");
+  say(dim(`  ${CLAUDE_SETTINGS} (backup: settings.json.bak)`));
+}
+
+/** `studio report <event> --source <name> --id <session> --project <name> [--title …] [--tool …]` */
+async function report(args: string[]) {
+  const usage = "usage: studio report <start|prompt|tool|waiting|idle|end> --source <name> --id <session id> --project <name> [--title <text>] [--tool <text>]";
+  const event = args[0] ?? die(usage);
+  const opt = (name: string) => {
+    const i = args.indexOf(`--${name}`);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const body = { event, source: opt("source") ?? die(usage), id: opt("id") ?? die(usage), project: opt("project") ?? die(usage), machine: hostname(), ...(opt("title") ? { title: opt("title") } : {}), ...(opt("tool") ? { tool: opt("tool") } : {}) };
+  const url = SUPPORT ? SETTINGS.main! : URL_;
+  const res = await fetch(`${url}/api/report`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(SUPPORT ? { authorization: `Bearer ${SETTINGS.mainKey}` } : {}) },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  }).catch((e: Error) => die(`can't reach Studio at ${url}: ${e.message}`));
+  const out = (await res.json().catch(() => ({}))) as { floor?: string; status?: string; error?: string };
+  if (!res.ok) die(out.error ?? `Studio answered ${res.status}`);
+  say(`Reported: ${out.status} on the ${out.floor} floor`);
+}
+
+async function autoupdate(sub: string | undefined) {
+  const { writeSettings: save } = await import("../apps/hub/src/access.ts");
+  if (sub === "on" || sub === "off") {
+    await save(STUDIO_HOME, { autoUpdate: sub === "on" });
+    say(sub === "on" ? "Auto-update on: Studio checks every 6 hours and updates itself and T3 once agents are idle." : "Auto-update off. Run 'studio update' when you want to update.");
+    if (await up(URL_)) say(dim("The running hub picks this up at its next check."));
+  } else if (sub === undefined) {
+    const state = await readT3State(STUDIO_HOME);
+    say(`Auto-update is ${SETTINGS.autoUpdate === false ? "off" : "on"} ${dim("(studio autoupdate on|off)")}`);
+    if (state.verified) say(`  T3 ${state.verified} last passed Studio's check here`);
+    if (state.failed) say(yellow(`  T3 ${state.failed} failed it: ${(state.problems ?? []).join("; ")}`));
+  } else die("usage: studio autoupdate [on|off]");
 }
 
 async function pair(args: string[]) {
@@ -861,7 +1240,19 @@ switch (cmd) {
     break;
   }
   case "update":
-    await update();
+    await update(rest);
+    break;
+  case "autoupdate":
+    await autoupdate(rest[0]);
+    break;
+  case "hooks":
+    hooks(rest[0]);
+    break;
+  case "commandcode":
+    commandcode(rest[0]);
+    break;
+  case "report":
+    await report(rest);
     break;
   case "open":
     openBrowser();

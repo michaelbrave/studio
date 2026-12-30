@@ -1,7 +1,9 @@
 # Upstream log (T3 Code)
 
-Pinned worker version: **t3 0.1.3** (reference source: T3 Code @ `339179f`, 0.0.45; re-read
-the docs at 0.1.3 before relying on details below).
+Starting worker version: **t3 0.1.18** (`T3_VERSION`). Machines move to newer stable releases
+on their own once Studio's compatibility check passes (`studio update`, IDEA-031); what Studio
+needs is listed in `packages/t3-bridge/src/compat.ts`. Earlier notes below were written against
+0.1.3 (reference source: T3 Code @ `339179f`, 0.0.45).
 
 ## Found
 
@@ -32,6 +34,18 @@ the docs at 0.1.3 before relying on details below).
 
 - **No local merge in 0.1.3.** `t3_thread_merge_back` (0.0.45 source) is gone; integration is push +
   PR (`git.runStackedAction`). Studio integrates locally through an agent job in the project root.
+
+- **0.1.3 → 0.1.18** (checked 2026-12-29): 28 MCP tools removed (`create_threads`, `delegate_task`,
+  `task_status`, the `preview_*`/`device_*`/`html_*` tools, `t3_worktree_handoff`/`_status`, ...) and 30
+  added (issues, pull requests, CI, `t3_workflow`, `t3_thread_handoff`, `t3_thread_force_stop`, ...).
+  None Studio calls were removed. Arguments lost their explicit `null` alternatives (nulls are still
+  accepted); `modelSelection` now requires `instanceId` + `model`; `t3_thread_list` needs `projectId` or
+  `allProjects`. **`t3_thread_launch` now takes `clientRequestId`**, the retry key asked for above:
+  Studio could drop its title-marker workaround.
+- **New T3 answers 503 while it migrates its database** on first start. Studio now waits for a
+  non-5xx answer before pairing.
+- **`t3 update` from 0.1.3 doesn't rewrite a launcher written by a newer installer**: it downloads the
+  release and prints its path. Running that release's `t3 install` switches the command.
 
 ## Filed
 

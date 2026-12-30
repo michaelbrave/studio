@@ -84,8 +84,10 @@ export function studioMcpServer(hub: Hub, scope: McpScope = "hermes"): McpServer
         const doing = a.doing ? `, latest: ${a.doing}` : "";
         lines.push(`- ${a.roleTitle} on "${a.jobTitle}" @ ${a.floor}: ${a.status}${doing} [attempt ${a.attemptId}]`);
       }
-      const proposed = (s.cards as Array<{ column: string }>).filter((c) => c.column === "proposed").length;
-      if (proposed) lines.push(`${proposed} proposed card(s) wait for approval on the Board (approve them in Studio).`);
+      const proposed = s.tasks.filter((t) => t.status === "proposed").length;
+      const needsYou = s.tasks.filter((t) => t.status === "needs_you" || t.status === "blocked").length;
+      if (proposed) lines.push(`${proposed} proposed task(s) wait for approval in the Inbox.`);
+      if (needsYou) lines.push(`${needsYou} task(s) need the user (results to check, questions or failures): see studio_tasks.`);
       return text(lines.join("\n"));
     },
   );
@@ -250,7 +252,7 @@ function registerDeskTools(server: McpServer, hub: Hub) {
           const who = same.map((m) => `${m.displayName} (staff id ${m.name}, ${busy.has(m.name) ? "busy" : "free"})`).join(", ");
           return text(
             `Not hired: ${who} already ${same.length === 1 ? "holds" : "hold"} the ${i.role} role. Give the work to them with studio_start_job staff=<id> ` +
-              `(or studio_start_card). Only if the user wants another one working in parallel, call studio_hire again with evenIfRedundant=true.`,
+              `(or studio_add_task with their staff id). Only if the user wants another one working in parallel, call studio_hire again with evenIfRedundant=true.`,
           );
         }
       }
@@ -325,7 +327,6 @@ function registerDeskTools(server: McpServer, hub: Hub) {
         harness: z.enum(PROVIDERS).optional(),
         model: z.string().optional().describe("Optional model override for this job"),
         review: z.boolean().optional(),
-        card: z.string().optional().describe("A card id from studio_board this job works on"),
         oneOff: z.boolean().optional().describe("Bring in a one-off agent for the role even if a staff member is free"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -346,107 +347,102 @@ function registerDeskTools(server: McpServer, hub: Hub) {
         ...(i.harness ? { provider: i.harness } : {}),
         ...(i.model ? { model: i.model } : {}),
         ...(i.review !== undefined ? { autoReview: i.review } : {}),
-        ...(i.card ? { card: i.card } : {}),
         by: "the Studio Manager",
       });
       const name = staff ? ((await hub.staff?.get(staff).catch(() => null))?.displayName ?? staff) : null;
       return text(
-        `Started "${i.title}" (attempt ${attemptId}). ${name ? `${name} is on it` : "A one-off agent is on it"}; it shows in the office, on the Board and in the Jobs tab.`,
+        `Started "${i.title}" (attempt ${attemptId}). ${name ? `${name} is on it` : "A one-off agent is on it"}; it shows in the office, in the Inbox and in the Jobs tab.`,
       );
     },
   );
 
   server.registerTool(
-    "studio_board",
+    "studio_tasks",
     {
       description:
-        "The task board as JSON: every card with its id, column (proposed, backlog, ready, doing, review, done, blocked), project, role, priority, and the state of its latest job. Optionally only one project (\"<computer>/<projectId>\"). Use it to answer 'what is left?' and before adding cards, so you do not add one that is already there.",
-      inputSchema: { project: z.string().optional() },
+        "Every task as JSON: id, title, status (proposed, backlog, ready, running, needs_you, done, blocked), computer/project, placement (fixed or any machine with the repo), role, priority, depends_on and its latest attempt. Optionally one project (\"<computer>/<projectId>\") or one status. Use it to answer 'what is left?' and before adding tasks, so you don't add one that's already there.",
+      inputSchema: { project: z.string().optional(), status: z.enum(["proposed", "backlog", "ready", "running", "needs_you", "done", "blocked"]).optional() },
       annotations: { readOnlyHint: true },
     },
-    async ({ project }) => {
-      const s = await hub.state();
-      const jobs = s.jobs as unknown as Array<{ id: string; milestone: string | null; attempts: Array<{ id: string; state: string; staff: string | null }> }>;
-      const cards = (s.cards as Array<{ id: string; title: string; column: string; project: string; role: string; priority: string; jobs: string[]; body: string }>)
-        .filter((c) => !project || c.project === project)
-        .map((c) => {
-          const job = jobs.find((j) => j.id === c.jobs.at(-1));
-          const a = job?.attempts.at(-1);
-          return {
-            id: c.id,
-            title: c.title,
-            column: c.column,
-            project: c.project,
-            role: c.role,
-            priority: c.priority,
-            job: a ? { attemptId: a.id, state: LABEL[a.state] ?? a.state, staff: a.staff, milestone: job?.milestone ?? null } : null,
-            details: c.body.slice(0, 300),
-          };
-        });
-      return json(cards);
+    async ({ project, status }) => {
+      const tasks = hub.tasks.list(status ? { status } : {}).filter((t) => !project || `${t.worker}/${t.project}` === project);
+      return json(tasks.map((t) => ({
+        id: t.id, title: t.title, status: t.status, project: `${t.worker}/${t.project}`, placement: t.placement,
+        role: t.role, staff: t.staff, priority: t.priority, depends_on: t.depends_on, attemptId: t.attempt_id,
+        createdBy: t.created_by, brief: t.brief.slice(0, 300), result: t.result?.slice(0, 300) ?? null,
+      })));
     },
   );
 
   server.registerTool(
-    "studio_add_card",
+    "studio_add_task",
     {
       description:
-        "Add a task card to the Board for later (column backlog by default; ready when it can start now). role is a role name from studio_catalog; body says what to do and the acceptance criteria. Use this to keep track of work the user mentions that is not started yet.",
+        "Add a task. It starts by itself as soon as its dependencies are done and a machine has room (status ready), or waits for the user's approval (propose=true). project is \"<computer>/<projectId>\"; anyMachine=true lets it run on any online computer that has the same repository. dependsOn lists task ids; the task gets their results in its brief. role is from studio_catalog. Use it for work the user wants done, including work for later or in a chain.",
       inputSchema: {
         project: z.string(),
         title: z.string(),
-        role: z.string(),
-        body: z.string().optional(),
+        brief: z.string().describe("What to do, and the acceptance criteria"),
+        role: z.string().optional(),
+        staff: z.string().optional(),
+        kits: z.array(z.string()).optional(),
+        dependsOn: z.array(z.string()).optional(),
         priority: z.enum(["high", "normal", "low"]).optional(),
-        column: z.enum(["backlog", "ready"]).optional(),
+        anyMachine: z.boolean().optional(),
+        propose: z.boolean().optional().describe("Wait for the user's approval before it can start"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async (i) => {
-      const card = await hub.workflow.createCard({
-        project: i.project,
-        title: i.title,
-        role: i.role,
-        column: i.column ?? "backlog",
-        ...(i.body ? { body: i.body } : {}),
-        ...(i.priority ? { priority: i.priority } : {}),
+      const [worker, ...rest] = i.project.split("/");
+      const t = hub.createTask({
+        worker: worker!, project: rest.join("/"), title: i.title, brief: i.brief, role: i.role ?? "worker",
+        ...(i.staff ? { staff: i.staff } : {}), ...(i.kits ? { kits: i.kits } : {}), ...(i.dependsOn ? { dependsOn: i.dependsOn } : {}),
+        ...(i.priority ? { priority: i.priority } : {}), placement: i.anyMachine ? "any" : "fixed",
+        status: i.propose ? "proposed" : "ready", createdBy: "the Studio Manager", background: false,
       });
-      return text(`Added card ${card.id} "${card.title}" to ${card.column}.`);
+      return text(`Added task ${t.id} "${t.title}" (${t.status}).`);
     },
   );
 
   server.registerTool(
-    "studio_update_card",
+    "studio_make_kit",
     {
       description:
-        "Change a card: move it to another column (approve a proposed card by moving it to backlog or ready), reassign its role, retitle it, change its priority or details. Cards with a job move by themselves as the job goes; move those only when the user asks.",
+        "Make a kit (a swappable tool library) from skills and MCP servers on the user's computer, or Studio gateway MCPs (\"studio/<name>\"). studio_hire's options list what's available. Equip it on a task or job with kits: [name], or on a staff member. Secrets in MCP configs become ${ENV_VAR} placeholders. Only when the user asked.",
       inputSchema: {
-        card: z.string(),
-        column: z.enum(["proposed", "backlog", "ready", "doing", "review", "done", "blocked"]).optional(),
-        role: z.string().optional(),
+        name: z.string().describe("Short name, e.g. web-research"),
         title: z.string().optional(),
-        priority: z.enum(["high", "normal", "low"]).optional(),
-        body: z.string().optional(),
+        description: z.string().optional().describe("When to use this kit"),
+        skills: z.array(z.string()).optional(),
+        mcp: z.array(z.string()).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ card, ...patch }) => {
-      const c = await hub.workflow.updateCard(card, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)));
-      return text(`Card ${c.id} "${c.title}" is in ${c.column}.`);
-    },
+    async (i) => text(`Made kit ${(await hub.makeKit(i)).name}.`),
   );
 
   server.registerTool(
-    "studio_start_card",
+    "studio_task",
     {
       description:
-        "Start the job for a card. A free staff member in the card's role takes it (or the one you name with staff); only if none is free is a one-off agent brought in. The card moves through doing, review and done by itself.",
-      inputSchema: { card: z.string(), staff: z.string().optional() },
-      annotations: { readOnlyHint: false, destructiveHint: false },
+        "Act on a task: approve (a proposed one), accept (its result is good: it's done and tasks that depend on it can start), send_back (with note: the same agent continues in its thread), retry (start a failed or blocked one over), discard (remove one that hasn't started). Only act when the user asked.",
+      inputSchema: { task: z.string(), action: z.enum(["approve", "accept", "send_back", "retry", "discard"]), note: z.string().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    async ({ card, staff }) => {
-      const { attemptId } = await hub.workflow.startCard(card, { ...(staff ? { staff } : {}), by: "the Studio Manager" });
-      return text(`Started card ${card} (attempt ${attemptId}).`);
+    async ({ task, action, note }) => {
+      if (action === "approve") hub.approveTask(task);
+      else if (action === "accept") hub.acceptTask(task);
+      else if (action === "send_back") {
+        if (!note?.trim()) throw new Error("send_back needs a note saying what to change");
+        await hub.sendBackTask(task, note);
+      } else if (action === "retry") hub.retryTask(task);
+      else {
+        hub.discardTask(task);
+        return text(`Discarded task ${task}.`);
+      }
+      const t = hub.tasks.get(task);
+      return text(`Task ${t.id} "${t.title}" is ${t.status.replace("_", " ")}.`);
     },
   );
 
@@ -520,14 +516,14 @@ function registerDeskTools(server: McpServer, hub: Hub) {
   server.registerTool(
     "studio_plan",
     {
-      description: "Ask the Producer to plan a goal into board cards for a project (\"<computer>/<projectId>\"). The cards land in Proposed for the user to approve.",
+      description: "Ask the Producer to plan a goal into tasks for a project (\"<computer>/<projectId>\"), with dependencies so independent ones run in parallel. The tasks arrive proposed, for the user to approve in the Inbox.",
       inputSchema: { project: z.string(), goal: z.string() },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ project, goal }) => {
       const [worker, ...rest] = project.split("/");
       const { attemptId } = await hub.workflow.plan({ worker: worker!, project: rest.join("/"), goal });
-      return text(`The Producer is planning (attempt ${attemptId}); proposed cards will appear on the Board.`);
+      return text(`The Producer is planning (attempt ${attemptId}); proposed tasks will appear in the Inbox.`);
     },
   );
 }

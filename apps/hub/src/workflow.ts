@@ -1,9 +1,8 @@
-// The work loop around Jobs (PLAN.md §8 and §11, Stage 1): job notes in the vault and the memory
-// brief built from them, the task board, the Producer's plans, accept/reject, serial integration,
-// and ratings. The Hub owns execution; this owns what the results mean.
+// The work loop around Jobs: job notes in the vault and the memory brief built from them, the
+// Producer's plans (proposed tasks), accept/reject, serial integration, and ratings. The Hub owns
+// execution and tasks (tasks.ts); this owns what the results mean.
 
 import type { Provider, RoleManifest } from "@studio/kits";
-import { Board, type Card, type Column } from "./board.ts";
 import { TERMINAL_STATES, type Attempt, type Job } from "./db.ts";
 import { parseCards, type Handoff } from "./handoff.ts";
 import { HARNESSES, INSTANCE, type Hub } from "./hub.ts";
@@ -22,14 +21,12 @@ export interface RatingInput {
 }
 
 export class Workflow {
-  readonly board: Board;
   private readonly hub: Hub;
   private readonly vault: Vault;
 
   constructor(hub: Hub, vault: Vault) {
     this.hub = hub;
     this.vault = vault;
-    this.board = new Board(vault);
   }
 
   private job(id: string): Job {
@@ -80,7 +77,18 @@ export class Workflow {
   /** Called once per finished Attempt, after its handoff was read. */
   async onResult(a: Attempt, job: Job, handoff: Handoff | undefined, finalMessage: string): Promise<void> {
     await this.recordJob(a, job, handoff, finalMessage);
-    if (job.kind === "planning") await this.proposeCards(a, job, finalMessage);
+    // What the task produced, for the tasks that build on it.
+    const task = this.hub.tasks.forAttempt(a.id);
+    if (task) {
+      const summary = [
+        handoff?.status ? `Status: ${handoff.status}` : null,
+        handoff?.commit ? `Commit: ${handoff.commit} (on ${a.worker}, in this task's worktree branch)` : null,
+        handoff?.notes ? `Notes: ${handoff.notes}` : null,
+        `Final message: ${finalMessage.length > 1500 ? `${finalMessage.slice(0, 1500)}…` : finalMessage}`,
+      ].filter(Boolean).join("\n");
+      this.hub.tasks.setResult(task.id, summary);
+    }
+    if (job.kind === "planning") await this.proposeTasks(a, job, finalMessage);
     if (job.kind === "integration") this.finishIntegration(a, job, handoff);
   }
 
@@ -128,121 +136,9 @@ export class Workflow {
     });
   }
 
-  // ---------------------------------------------------------------- board
-
-  async linkCard(cardId: string, jobId: string) {
-    const card = await this.board.get(cardId);
-    await this.board.update(cardId, { jobs: [...card.jobs, jobId], column: "doing" });
-  }
-
-  async createCard(input: { project: string; title: string; role: string; priority?: Card["priority"]; body?: string; column?: Column }) {
-    if (!input.project.includes("/")) throw new Error("project must be <worker>/<projectId>");
-    return this.board.create({
-      title: input.title,
-      project: input.project,
-      role: input.role,
-      priority: input.priority ?? "normal",
-      column: input.column ?? "backlog",
-      createdBy: "you",
-      body: input.body ?? "",
-    });
-  }
-
-  async updateCard(id: string, patch: Partial<Pick<Card, "title" | "role" | "priority" | "body" | "column">>) {
-    return this.board.update(id, patch);
-  }
-
-  async discardCard(id: string) {
-    await this.board.get(id);
-    await this.vault.remove(`board/cards/${id}.md`);
-  }
-
-  /** Start a Job from a card: its Role, the Role's default Kits and runtime unless overridden. */
-  async startCard(id: string, opts: { provider?: Provider; kits?: string[]; autoReview?: boolean; staff?: string; by?: string } = {}) {
-    const card = await this.board.get(id);
-    if (!card.role) throw new Error("assign the card to a role first");
-    const [worker, ...rest] = card.project.split("/");
-    const project = rest.join("/");
-    const role = (await this.hub.catalog()).roles.find((r) => r.name === card.role);
-    if (!role) throw new Error(`unknown role ${card.role}`);
-    // The staff member asked for, or else one hired into this role with no job on, takes the card
-    // unless you chose a one-off setup.
-    const member = opts.staff
-      ? await this.hub.staff?.get(opts.staff)
-      : opts.provider || opts.kits
-        ? undefined
-        : ((await this.hub.freeStaff(card.role)) ?? undefined);
-    return this.hub.startJob({
-      worker: worker!,
-      project,
-      title: card.title,
-      brief: `${card.title}\n\n${card.body}`.trim(),
-      role: card.role,
-      ...(member ? { staff: member.name } : {}),
-      provider: opts.provider ?? member?.runtime ?? (role.preferred as Provider),
-      ...(opts.kits ? { kits: opts.kits } : {}),
-      ...(opts.autoReview === false ? { autoReview: false } : {}),
-      ...(opts.by ? { by: opts.by } : {}),
-      card: id,
-    });
-  }
-
-  /**
-   * Work that is still open (on the go, failed, or waiting for your review) but has no card gets
-   * one, so the Board shows it. Covers jobs started before every job got a card. Finished and
-   * decided work is left alone.
-   */
-  private async backfillCards() {
-    const onBoard = new Set((await this.board.list()).flatMap((c) => c.jobs));
-    const open = this.hub.db
-      .prepare(
-        `SELECT j.*, a.role AS a_role, a.worker AS a_worker FROM jobs j JOIN attempts a ON a.job_id = j.id
-         WHERE j.kind = 'work' AND j.reviews_attempt IS NULL AND j.milestone IS NULL
-           AND a.created_at = (SELECT MAX(created_at) FROM attempts b WHERE b.job_id = j.id)
-           AND a.state != 'stopped'`,
-      )
-      .all() as unknown as Array<Job & { a_role: string | null; a_worker: string }>;
-    for (const j of open) {
-      if (onBoard.has(j.id)) continue;
-      await this.board.create({
-        title: j.title,
-        project: `${j.a_worker}/${j.project}`,
-        role: j.a_role ?? "",
-        priority: "normal",
-        column: "doing",
-        createdBy: "studio (from an existing job)",
-        body: j.brief,
-        jobs: [j.id],
-      });
-    }
-  }
-
-  /** Keep each card's column in step with its latest work Job. Cards without jobs are yours to move. */
-  private async syncBoard() {
-    await this.backfillCards();
-    for (const card of await this.board.list()) {
-      const jobId = card.jobs.at(-1);
-      if (!jobId) continue;
-      let job: Job;
-      try {
-        job = this.job(jobId);
-      } catch {
-        continue;
-      }
-      const a = this.latestAttempt(jobId);
-      let column: Column = card.column;
-      if (job.milestone === "integrated") column = "done";
-      else if (job.milestone === "rejected") column = "ready";
-      else if (a?.state === "result_available") column = "review";
-      else if (a?.state === "failed" || a?.state === "stopped") column = "blocked";
-      else if (a) column = "doing";
-      if (column !== card.column) await this.board.update(card.id, { column });
-    }
-  }
-
   // ---------------------------------------------------------------- planning
 
-  /** Ask a Producer to turn a goal into proposed cards for one project. */
+  /** Ask a Producer to turn a goal into proposed tasks for one project. You approve them in the Inbox. */
   async plan(input: { worker: string; project: string; goal: string; provider?: Provider }) {
     const { roles } = await this.hub.catalog();
     const roster = roles
@@ -250,7 +146,7 @@ export class Workflow {
       .map((r) => `- \`${r.name}\` — ${r.title} (${r.department}): ${r.description}`)
       .join("\n");
     const brief = [
-      "Plan this goal as task cards for the studio board:",
+      "Plan this goal as tasks (written as a `cards` block) for the studio:",
       "",
       input.goal,
       "",
@@ -259,6 +155,7 @@ export class Workflow {
       "",
       "Acceptance criteria:",
       "- One `cards` block with 3–8 cards, each assigned to a role from the roster",
+      "- `depends_on` lists the titles of cards that must be finished first; cards without it can run in parallel",
       "- Every card has acceptance criteria someone else can check",
       "- Assumptions are stated; open questions are listed in the handoff",
     ].join("\n");
@@ -274,26 +171,38 @@ export class Workflow {
     });
   }
 
-  private async proposeCards(a: Attempt, job: Job, finalMessage: string) {
+  /** The Producer's cards become proposed tasks, linked by their depends_on titles. */
+  private async proposeTasks(a: Attempt, job: Job, finalMessage: string) {
     const known = new Set((await this.hub.catalog()).roles.map((r) => r.name));
     const proposed = parseCards(finalMessage);
     if (proposed.length === 0) {
       this.hub.note(a, "the Producer's final message had no cards block");
       return;
     }
+    const byTitle = new Map<string, string>();
     for (const c of proposed) {
-      const deps = c.dependsOn.length ? `\n\nDepends on: ${c.dependsOn.join("; ")}` : "";
-      await this.board.create({
+      const deps = c.dependsOn.map((t) => byTitle.get(t.trim().toLowerCase())).filter((d): d is string => Boolean(d));
+      const missing = c.dependsOn.filter((t) => !byTitle.has(t.trim().toLowerCase()));
+      const role = known.has(c.role) && !NOT_ASSIGNABLE.has(c.role) ? c.role : "worker";
+      const task = this.hub.tasks.create({
+        worker: a.worker,
+        project: job.project,
         title: c.title,
-        project: `${a.worker}/${job.project}`,
-        role: known.has(c.role) && !NOT_ASSIGNABLE.has(c.role) ? c.role : "",
+        brief: [
+          c.description,
+          missing.length ? `Depends on (not in this plan): ${missing.join("; ")}` : "",
+          known.has(c.role) ? "" : `(The Producer suggested role "${c.role}", which does not exist.)`,
+        ].filter(Boolean).join("\n\n"),
+        role,
         priority: c.priority,
-        column: "proposed",
+        status: "proposed",
+        dependsOn: deps,
         createdBy: `producer (${job.id})`,
-        body: `${c.description}${deps}${known.has(c.role) ? "" : `\n\n(The Producer suggested role "${c.role}", which does not exist.)`}`,
+        department: job.department,
       });
+      byTitle.set(c.title.trim().toLowerCase(), task.id);
     }
-    this.hub.note(a, `proposed ${proposed.length} cards for your approval`);
+    this.hub.note(a, `proposed ${proposed.length} tasks for your approval`);
   }
 
   // ---------------------------------------------------------------- review milestones
@@ -305,6 +214,8 @@ export class Workflow {
     if (a?.state !== "result_available") throw new Error("the job has no result to accept yet");
     this.hub.db.prepare("UPDATE jobs SET milestone = 'accepted' WHERE id = ?").run(jobId);
     this.hub.note(a, "you accepted the result");
+    const task = this.hub.tasks.forJob(jobId);
+    if (task && task.status !== "done") this.hub.tasks.accept(task.id);
   }
 
   reject(jobId: string, note?: string) {
@@ -490,7 +401,6 @@ export class Workflow {
   // ---------------------------------------------------------------- tick
 
   async tick() {
-    await this.syncBoard();
     await this.vault.commit();
   }
 }

@@ -32,7 +32,37 @@ export interface Observed {
   stale: boolean;
   readOnly: boolean;
   chatId?: string;
+  /** What a reported session is doing right now (its current tool), if the source says. */
+  doing?: string | null;
 }
+
+/**
+ * One event from an agent session Studio doesn't run, reported by a hook or wrapper on any
+ * machine (`bin/studio-hook.mjs`, `studio report`). Events, not snapshots: a terminal session can
+ * sit idle for hours and still be there.
+ */
+export interface ReportEvent {
+  source: string;
+  /** Hostname of the machine the session runs on. */
+  machine: string;
+  /** Session id, unique within the source. */
+  id: string;
+  /** Project (the session's folder name). */
+  project: string;
+  /** start | prompt | tool | waiting | idle | end, or a status from the session vocabulary. */
+  event: string;
+  /** The session's first prompt names it; later prompts don't rename it. */
+  title?: string;
+  tool?: string;
+  model?: string;
+}
+
+const REPORT_STATUS: Record<string, string> = { start: "idle", prompt: "running", tool: "running", waiting: "waiting", idle: "idle" };
+/** Reported sessions leave the office when they end, after a long idle, or when they go silent. */
+const IDLE_TTL = 30 * 60_000;
+const SILENT_TTL = 6 * 60 * 60_000;
+/** A session said to be working that has sent nothing for this long may have crashed. */
+const RUNNING_STALE = 10 * 60_000;
 
 function key(...parts: string[]) {
   return "watch-" + createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
@@ -63,6 +93,7 @@ async function discover(worker: T3Worker, projectId: string) {
 export class Watch {
   private readonly db: DatabaseSync;
   private readonly sessions = new Map<string, Observed>();
+  private readonly reported = new Map<string, Observed>();
   private readonly sending = new Set<string>();
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -142,8 +173,40 @@ export class Watch {
     }
   }
 
+  /** Record one reported event. `floor` is the worker floor the machine maps to. */
+  report(ev: ReportEvent, floor: string, now = Date.now()): Observed | undefined {
+    for (const k of ["source", "machine", "id", "project", "event"] as const) {
+      if (typeof ev[k] !== "string" || !ev[k].length || ev[k].length > 256) throw new Error(`report needs a ${k}`);
+    }
+    const id = key("report", ev.source, ev.machine, ev.id);
+    if (ev.event === "end") {
+      this.reported.delete(id);
+      return undefined;
+    }
+    const status = REPORT_STATUS[ev.event] ?? ([...active, ...finished].includes(ev.event) ? ev.event : undefined);
+    if (!status) throw new Error(`unknown report event ${ev.event}`);
+    const prev = this.reported.get(id);
+    const title = prev && prev.title !== "New session" ? prev.title : (ev.title?.replace(/\s+/g, " ").trim().slice(0, 80) || prev?.title || "New session");
+    const next: Observed = {
+      id, worker: floor, project: ev.project, source: ev.source, title, threadId: ev.id, status,
+      provider: ev.source, model: ev.model ?? prev?.model ?? "", observedAt: now, stale: false, readOnly: true,
+      doing: status === "running" && ev.tool ? ev.tool : status === "running" ? (prev?.doing ?? null) : null,
+    };
+    this.reported.set(id, next);
+    return next;
+  }
+
+  private expireReported(now = Date.now()) {
+    for (const [id, s] of this.reported) {
+      const age = now - s.observedAt;
+      if (age > SILENT_TTL || (finished.includes(s.status) && age > IDLE_TTL)) this.reported.delete(id);
+      else s.stale = s.status === "running" && age > RUNNING_STALE;
+    }
+  }
+
   list() {
-    const sessions = [...this.sessions.values()];
+    this.expireReported();
+    const sessions = [...this.sessions.values(), ...this.reported.values()];
     if (!sessions.length) return [];
     const attempts = this.db.prepare("SELECT 1 FROM attempts WHERE worker = ? AND thread_id = ?");
     const chats = this.db.prepare("SELECT id FROM chats WHERE worker = ? AND thread_id = ?");

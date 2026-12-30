@@ -15,6 +15,4 @@ kits:
 memory:
   read: ["studio/", "projects/{project}/", "staff/{staff}/"]
   write: ["staff/{staff}/", "projects/{project}/inbox/"]
-game:
-  points: [polish]
-  categories: [review, debugging]
+ratings: [review, debugging]

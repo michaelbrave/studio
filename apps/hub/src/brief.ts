@@ -1,6 +1,6 @@
 // The morning brief: once a day, one Discord message with what happened since the last brief and
 // what stands now (waiting for you, ready to review, working, machines down). Built only from the
-// hub's own records (attempt_log, jobs, the board), so it costs no model tokens and never guesses.
+// hub's own records (attempt_log, jobs, tasks), so it costs no model tokens and never guesses.
 //
 // Scheduling: at the time in notify.json "brief" (default "08:00", false turns it off). If the hub
 // was off at that time, the brief is sent when it starts, up to CATCH_UP after the hour; later than
@@ -39,9 +39,10 @@ export interface BriefInput {
   waiting: Item[];
   toReview: Item[];
   working: Item[];
-  proposedCards: number;
+  proposedTasks: number;
   /** Card counts per column (proposed is reported separately). */
-  board: Record<string, number>;
+  /** Task counts by status. */
+  tasks: Record<string, number>;
   workers: Array<{ name: string; online: boolean }>;
 }
 
@@ -130,13 +131,13 @@ export function composeBrief(b: BriefInput): string {
     section("🙋", "Waiting for you", b.waiting.map(who)),
     section("👀", "Ready for your review", b.toReview.map(who)),
     section("🛠️", "Working", b.working.map(who)),
-    b.proposedCards ? `🗂️ ${b.proposedCards} proposed card${b.proposedCards === 1 ? "" : "s"} to approve on the Board` : null,
+    b.proposedTasks ? `🗂️ ${b.proposedTasks} proposed task${b.proposedTasks === 1 ? "" : "s"} to approve in the Inbox` : null,
     offline.length ? `🔌 Offline: ${offline.join(", ")}` : null,
   ].filter((s): s is string => s !== null);
   out.push(`**Now**\n${now.length ? now.join("\n") : "Nothing is running or waiting for you."}`);
 
-  const board = ["ready", "doing", "review", "blocked", "done"].filter((c) => b.board[c]).map((c) => `${b.board[c]} ${c}`);
-  if (board.length) out.push(`Board: ${board.join(" · ")}`);
+  const tasks = ["ready", "running", "needs_you", "blocked", "done"].filter((c) => b.tasks[c]).map((c) => `${b.tasks[c]} ${c.replace("_", " ")}`);
+  if (tasks.length) out.push(`Tasks: ${tasks.join(" · ")}`);
 
   const text = out.join("\n\n");
   return text.length > MAX ? `${text.slice(0, MAX - 30)}…\n(more in Studio)` : text;

@@ -117,3 +117,18 @@ test("letting someone go removes them", async () => {
   assert.deepEqual(await staff.list(), []);
   await assert.rejects(staff.fire("ken"), /no staff member/);
 });
+
+test("a kit made from your own tools loads, keeps secrets out, and can be equipped on any role", async () => {
+  const { staff } = setup();
+  const name = await staff.makeKit({ name: "Docs Helper", description: "Docs lookups", skills: ["release-notes"], mcp: ["docs"] });
+  assert.equal(name, "docs-helper");
+  const loadout = await loadLoadout({ rolesDir: [BUILTIN.roles], kitsDir: [BUILTIN.kits, staff.kitsDir], role: "worker", kits: [name], anyKits: true });
+  const kit = loadout.kits.find((k) => k.manifest.name === name)!;
+  assert.equal(kit.manifest.title, "Docs Helper");
+  assert.equal(kit.manifest.description, "Docs lookups");
+  assert.ok(kit.skills.has("release-notes"));
+  assert.doesNotMatch(JSON.stringify(kit.mcpServers), /secret/);
+  await assert.rejects(staff.makeKit({ name: "docs-helper", skills: ["release-notes"] }), /already have a kit/);
+  await assert.rejects(staff.makeKit({ name: "empty" }), /at least one/);
+  await assert.rejects(staff.makeKit({ name: "x", skills: ["nope"] }), /not found/);
+});

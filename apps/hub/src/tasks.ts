@@ -1,12 +1,19 @@
-// Executable SQLite Task DAG, deterministic backlog scheduler, and Inbox view.
-// Replaces passive markdown board cards for autonomous orchestration while giving humans a
-// minimal 3-bucket Inbox: Needs you / Running / Done.
+// Tasks: the one model of work in Studio. Every piece of work is a task, whether you, the Studio
+// Manager or the Producer asked for it, or it was started directly as a job. Tasks form a DAG
+// (task_deps); the hub's tick starts ready tasks on a machine with room, hands each task the
+// results of the tasks it depends on, and routes finished work to the Inbox:
+// Needs you / Running / Done.
 
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Attempt, Job } from "./db.ts";
 
-export type TaskStatus = "backlog" | "ready" | "running" | "needs_you" | "done" | "blocked";
+/** proposed: suggested (by the Producer) and waiting for your approval. backlog: approved, waiting
+ *  for its dependencies. ready: can start. needs_you: a result to check, a question, or a failure. */
+export type TaskStatus = "proposed" | "backlog" | "ready" | "running" | "needs_you" | "done" | "blocked";
+/** fixed: runs on `worker`. any: any online machine with the same repository (by T3's
+ *  repositoryIdentity), picked by free capacity when the task starts. */
+export type Placement = "fixed" | "any";
 export type DeliverableType = "git_branch" | "vault_doc" | "external_artifact";
 export type AutonomyTier = "L0" | "L1" | "L2";
 
@@ -33,6 +40,11 @@ export interface TaskRow {
   job_id: string | null;
   attempt_id: string | null;
   depends_on: string[];
+  placement: Placement;
+  /** Who asked for it: "you", "the Studio Manager", "producer (job_…)", "a direct job". */
+  created_by: string;
+  /** What the task produced, from its handoff: passed on to the tasks that depend on it. */
+  result: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -51,8 +63,10 @@ export interface CreateTaskInput {
   autonomyTier?: AutonomyTier;
   background?: boolean;
   priority?: "high" | "normal" | "low";
-  status?: "backlog" | "ready";
+  status?: "proposed" | "backlog" | "ready";
   dependsOn?: string[];
+  placement?: Placement;
+  createdBy?: string;
   maxTokens?: number | null;
   maxWallClockMs?: number | null;
   maxRetries?: number;
@@ -94,6 +108,9 @@ export class TaskStore {
       job_id: (row.job_id as string | null) ?? null,
       attempt_id: (row.attempt_id as string | null) ?? null,
       depends_on: deps.map((d) => d.depends_on),
+      placement: (row.placement as Placement) || "fixed",
+      created_by: String(row.created_by ?? "you"),
+      result: (row.result as string | null) ?? null,
       created_at: Number(row.created_at),
       updated_at: Number(row.updated_at),
     };
@@ -133,14 +150,14 @@ export class TaskStore {
     for (const d of deps) {
       if (!this.db.prepare("SELECT 1 FROM tasks WHERE id = ?").get(d)) throw new Error(`unknown dependency task ${d}`);
     }
-    const initialStatus: TaskStatus = deps.length > 0 ? "backlog" : (input.status ?? "ready");
+    const initialStatus: TaskStatus = input.status === "proposed" ? "proposed" : deps.length > 0 ? "backlog" : (input.status ?? "ready");
     this.db
       .prepare(
         `INSERT INTO tasks (
           id, department, worker, project, title, brief, role, staff, kits, mcps,
           deliverable_type, autonomy_tier, background, priority, status,
-          max_tokens, max_wall_clock_ms, retries, max_retries, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+          max_tokens, max_wall_clock_ms, retries, max_retries, placement, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -161,6 +178,8 @@ export class TaskStore {
         input.maxTokens ?? null,
         input.maxWallClockMs ?? null,
         input.maxRetries ?? 2,
+        input.placement ?? "fixed",
+        input.createdBy ?? "you",
         now,
         now,
       );
@@ -198,6 +217,84 @@ export class TaskStore {
     this.db
       .prepare("UPDATE tasks SET status = 'running', job_id = ?, attempt_id = ?, updated_at = ? WHERE id = ?")
       .run(jobId, attemptId, now, taskId);
+  }
+
+  /** A job started directly (not from a task) becomes a running task, so all work is in one place. */
+  adopt(input: { worker: string; project: string; title: string; brief: string; role: string; staff: string | null; kits: string[]; department: string; background: boolean; createdBy: string; jobId: string; attemptId: string }, now = Date.now()): TaskRow {
+    const task = this.create({
+      worker: input.worker, project: input.project, title: input.title, brief: input.brief, role: input.role,
+      staff: input.staff, kits: input.kits, department: input.department, background: input.background,
+      createdBy: input.createdBy, maxRetries: 0, status: "ready",
+    }, now);
+    this.linkRun(task.id, input.jobId, input.attemptId, now);
+    return this.get(task.id);
+  }
+
+  /** The task an Attempt runs, if any. */
+  forAttempt(attemptId: string): TaskRow | undefined {
+    const row = this.db.prepare("SELECT * FROM tasks WHERE attempt_id = ?").get(attemptId) as Record<string, unknown> | undefined;
+    return row ? this.hydrate(row) : undefined;
+  }
+
+  forJob(jobId: string): TaskRow | undefined {
+    const row = this.db.prepare("SELECT * FROM tasks WHERE job_id = ? ORDER BY updated_at DESC LIMIT 1").get(jobId) as Record<string, unknown> | undefined;
+    return row ? this.hydrate(row) : undefined;
+  }
+
+  setResult(id: string, result: string, now = Date.now()) {
+    this.db.prepare("UPDATE tasks SET result = ?, updated_at = ? WHERE id = ?").run(result, now, id);
+  }
+
+  /** Where a task actually runs (an `any` task is placed when it starts). */
+  place(id: string, worker: string, project: string, now = Date.now()) {
+    this.db.prepare("UPDATE tasks SET worker = ?, project = ?, updated_at = ? WHERE id = ?").run(worker, project, now, id);
+  }
+
+  /** Approve a proposed task: it waits for its dependencies, then starts. */
+  approve(id: string, now = Date.now()): TaskRow {
+    const t = this.get(id);
+    if (t.status !== "proposed") throw new Error(`task ${id} is ${t.status}, not proposed`);
+    this.db.prepare("UPDATE tasks SET status = 'backlog', updated_at = ? WHERE id = ?").run(now, id);
+    this.promoteEligible(now);
+    return this.get(id);
+  }
+
+  /** Accept a task's result: it is done, and the tasks that depend on it can start. */
+  accept(id: string, now = Date.now()): TaskRow {
+    const t = this.get(id);
+    if (!["needs_you", "blocked", "running"].includes(t.status)) throw new Error(`task ${id} is ${t.status}; there is nothing to accept`);
+    this.db.prepare("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?").run(now, id);
+    this.promoteEligible(now);
+    return this.get(id);
+  }
+
+  /** Remove a task that hasn't started. Tasks that depend on it lose that dependency. */
+  discard(id: string) {
+    const t = this.get(id);
+    if (t.status === "running") throw new Error("the task is running; cancel its job first");
+    this.db.prepare("DELETE FROM task_deps WHERE task_id = ? OR depends_on = ?").run(id, id);
+    this.db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
+    this.promoteEligible();
+  }
+
+  /** What the tasks this one depends on produced, for its brief. */
+  dependencyContext(task: TaskRow): string {
+    if (!task.depends_on.length) return "";
+    const lines = task.depends_on.map((d) => {
+      const dep = this.get(d);
+      const where = dep.attempt_id ? ` (ran on ${dep.worker})` : "";
+      return `### ${dep.title}${where}\n${dep.result ?? "(no handoff notes were recorded)"}`;
+    });
+    return `\n\n## Results from the tasks this builds on\n\n${lines.join("\n\n")}`;
+  }
+
+  /** The machine a task must run on because a git-branch dependency's work is there. */
+  pinnedWorker(task: TaskRow): string | undefined {
+    for (const d of task.depends_on) {
+      const dep = this.get(d);
+      if (dep.deliverable_type === "git_branch" && dep.attempt_id) return dep.worker;
+    }
+    return undefined;
   }
 
   /** Deterministically promote backlog tasks whose dependencies are all `done`. */
@@ -272,7 +369,7 @@ export class TaskStore {
 
     return {
       needsYou: {
-        tasks: tasks.filter((t) => t.status === "needs_you" || t.status === "blocked"),
+        tasks: tasks.filter((t) => t.status === "needs_you" || t.status === "blocked" || t.status === "proposed"),
         jobs: unlinkedJobs.filter(
           (j) =>
             j.attempt_state === "awaiting_input" ||
@@ -281,7 +378,7 @@ export class TaskStore {
         ),
       },
       running: {
-        tasks: tasks.filter((t) => t.status === "running" || t.status === "ready"),
+        tasks: tasks.filter((t) => t.status === "running" || t.status === "ready" || t.status === "backlog"),
         jobs: unlinkedJobs.filter((j) => ["queued", "preparing", "running", "capacity_paused"].includes(j.attempt_state)),
       },
       done: {

@@ -18,7 +18,12 @@ import {
 const ROOT = join(import.meta.dirname, "../../..");
 const none = () => undefined;
 const loadout = (role: string, kits?: string[]) =>
-  loadLoadout({ rolesDir: join(ROOT, "roles"), kitsDir: join(ROOT, "kits"), role, ...(kits ? { kits } : {}) });
+  loadLoadout({
+    rolesDir: [join(ROOT, "roles"), join(ROOT, "packs/game-studio/roles")],
+    kitsDir: [join(ROOT, "kits"), join(ROOT, "packs/game-studio/kits")],
+    role,
+    ...(kits ? { kits } : {}),
+  });
 
 test("role manifest validation lists every issue", () => {
   assert.throws(
@@ -255,4 +260,11 @@ test("local worker overrides suppress inherited tools without suppressing the wo
   const conflict = compileLoadout({ loadout: base, provider: "codex", userTools,
     existing: p => p === ".codex/config.toml" ? { tracked: true, content: "" } : undefined });
   assert.equal(conflict.launchable, false);
+});
+
+test("roles say what you rate them on; the older game.categories still reads", async () => {
+  const { parseRoleManifest } = await import("../src/schema.ts");
+  const base = { name: "r", version: "1", runtime: { preferred: "claude" } };
+  assert.deepEqual(parseRoleManifest({ ...base, ratings: ["coding"] }).ratings, ["coding"]);
+  assert.deepEqual(parseRoleManifest({ ...base, game: { points: ["tech"], categories: ["design"] } }).ratings, ["design"]);
 });

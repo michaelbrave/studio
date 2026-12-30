@@ -14,9 +14,10 @@ import { handleMcp, mcpToken } from "./mcp.ts";
 import { handleGatewayMcp } from "./mcpGateway.ts";
 import { readNotifyConfig } from "./notify.ts";
 import { Vault } from "./vault.ts";
-import { checkUpdate, startUpdate, updateLog, updateScheduled, scheduleUpdate, cancelScheduledUpdate, updateRunning, recordUpdateError } from "./updates.ts";
+import { checkAll, checkT3Update, startUpdate, updateLog, updateScheduled, scheduleUpdate, cancelScheduledUpdate, updateRunning, recordUpdateError } from "./updates.ts";
 
 const settings = await readSettings(STUDIO_HOME);
+const t3Updates = () => checkT3Update(STUDIO_HOME);
 const PORT = Number(process.env.STUDIO_PORT ?? 4600);
 // "0.0.0.0" (studio lan on) lets other computers in, with the access key (access.ts).
 const HOST = process.env.STUDIO_HOST ?? settings.host ?? "127.0.0.1";
@@ -42,17 +43,17 @@ const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unk
   "GET /api/sessions/(watch-[a-f0-9]+)": (_, m) => hub.observedDetail(m[1]!),
   "POST /api/sessions/(watch-[a-f0-9]+)/respond": (b, m) => hub.answerObserved(m[1]!, b.requestId, b.decision),
   "POST /api/sessions/(watch-[a-f0-9]+)/send": (b, m) => hub.watch.detail(m[1]!, w => hub.t3(w), b.message ?? ""),
-  "GET /api/update": async () => ({ ...await checkUpdate(ROOT), scheduled: await updateScheduled(STUDIO_HOME), running: updateRunning() }),
+  "GET /api/update": async () => ({ ...await checkAll(ROOT, t3Updates), autoUpdate: (await readSettings(STUDIO_HOME)).autoUpdate !== false, scheduled: await updateScheduled(STUDIO_HOME), running: updateRunning() }),
   "POST /api/update": async (b) => {
     if (b.when === "idle") {
-      const result = await scheduleUpdate(ROOT, STUDIO_HOME);
+      const result = await scheduleUpdate(ROOT, STUDIO_HOME, t3Updates);
       hub.launchesPaused = true;
       return result;
     }
     if (b.when !== "now") throw new Error("Choose update now or when agents finish.");
     hub.launchesPaused = true;
     try {
-      const result = await startUpdate(ROOT, STUDIO_HOME);
+      const result = await startUpdate(ROOT, STUDIO_HOME, t3Updates);
       await cancelScheduledUpdate(STUDIO_HOME);
       return result;
     }
@@ -75,6 +76,7 @@ const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unk
     return hub.reconnect(worker.name);
   },
   "GET /api/hire/options": () => hub.hireOptions(),
+  "POST /api/kits": (b) => hub.makeKit(b),
   "POST /api/staff": (b) => hub.hire(b),
   "POST /api/staff/([\\w-]+)/fire": (_, m) => hub.fire(m[1]!),
   "GET /api/chats": async () => desk.list(),
@@ -107,14 +109,16 @@ const routes: Record<string, (body: any, match: RegExpMatchArray) => Promise<unk
   "GET /api/brief": async () => ({ text: await hub.brief() }),
   "GET /api/leaderboard": async () => hub.workflow.leaderboard(),
   "POST /api/plan": (b) => hub.workflow.plan(b),
-  "POST /api/cards": (b) => hub.workflow.createCard(b),
-  "POST /api/cards/([\\w-]+)": (b, m) => hub.workflow.updateCard(m[1]!, b),
-  "POST /api/cards/([\\w-]+)/start": (b, m) => hub.workflow.startCard(m[1]!, b),
-  "POST /api/cards/([\\w-]+)/discard": (_, m) => hub.workflow.discardCard(m[1]!),
-  "GET /api/inbox": async () => hub.tasks.inbox(),
+  "POST /api/report": async (b) => hub.report(b),
+  "GET /api/inbox": async () => hub.inbox(),
   "GET /api/tasks": async () => hub.tasks.list(),
-  "POST /api/tasks": async (b) => hub.tasks.create(b),
+  "POST /api/tasks": async (b) => hub.createTask(b),
   "POST /api/tasks/([\\w-]+)": async (b, m) => hub.tasks.update(m[1]!, b),
+  "POST /api/tasks/([\\w-]+)/approve": async (_, m) => hub.approveTask(m[1]!),
+  "POST /api/tasks/([\\w-]+)/accept": async (_, m) => hub.acceptTask(m[1]!),
+  "POST /api/tasks/([\\w-]+)/send-back": async (b, m) => hub.sendBackTask(m[1]!, b.note),
+  "POST /api/tasks/([\\w-]+)/retry": async (_, m) => hub.retryTask(m[1]!),
+  "POST /api/tasks/([\\w-]+)/discard": async (_, m) => (hub.discardTask(m[1]!), { ok: true }),
   "GET /api/policy": async () => hub.policy,
   "POST /api/policy": async (b) => Object.assign(hub.policy, b),
   "GET /api/routing": async () => hub.roleRouting,
@@ -230,7 +234,7 @@ setInterval(() => {
       if (!scheduled || updateRunning() || hub.busy() || await desk.busy()) return;
       if (!await updateScheduled(STUDIO_HOME) || hub.busy()) return;
       try {
-        await startUpdate(ROOT, STUDIO_HOME);
+        await startUpdate(ROOT, STUDIO_HOME, t3Updates);
       } catch (e) { await recordUpdateError(STUDIO_HOME, e); }
       finally {
         await cancelScheduledUpdate(STUDIO_HOME);
@@ -240,3 +244,21 @@ setInterval(() => {
     .catch((e) => console.error("reconcile failed:", e))
     .finally(() => (ticking = false));
 }, TICK_MS);
+
+// Auto-update: every few hours, look for new Studio commits and T3 releases and, if there are any,
+// schedule the update. The tick above runs it once no agent is working, as if you'd picked
+// "update when agents finish". Off with `studio autoupdate off`.
+const AUTO_UPDATE_MS = 6 * 60 * 60_000;
+async function autoUpdate() {
+  if ((await readSettings(STUDIO_HOME)).autoUpdate === false) return;
+  if (updateRunning() || await updateScheduled(STUDIO_HOME)) return;
+  const status = await checkAll(ROOT, t3Updates);
+  if (!status.available) return;
+  const what = [status.studioAvailable ? "new Studio commits" : "", status.t3.available ? `T3 ${status.t3.latest}` : ""].filter(Boolean).join(" and ");
+  await scheduleUpdate(ROOT, STUDIO_HOME, t3Updates);
+  hub.launchesPaused = true;
+  console.log(`Auto-update: ${what} available; updating once agents are idle.`);
+}
+const runAutoUpdate = () => void autoUpdate().catch((e) => console.error("auto-update check failed:", (e as Error).message));
+setTimeout(runAutoUpdate, 2 * 60_000).unref();
+setInterval(runAutoUpdate, AUTO_UPDATE_MS).unref();

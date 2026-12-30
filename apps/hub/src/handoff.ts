@@ -19,10 +19,12 @@ export interface Handoff {
 export function parseHandoff(text: string): Handoff | undefined {
   // Prefer the last "## Handoff" block. Agents without the Handoff Kit sometimes write the fields
   // without the heading; then read the whole message, so "Commit:"/"Outcome:" lines still count.
-  const at = text.lastIndexOf("## Handoff");
+  // The heading may also be bold ("**Handoff**") and the fields bullets ("- Status: done").
+  const headings = [...text.matchAll(/^\s*(?:#+\s*|\*\*)Handoff\b/gim)];
+  const at = headings.at(-1)?.index ?? -1;
   const block = at >= 0 ? text.slice(at) : text;
-  if (at < 0 && !/^\s*\**(Status|Commit|Outcome|Verdict)\**:/im.test(text)) return undefined;
-  const field = (name: string) => block.match(new RegExp(`^\\s*\\**${name}\\**:\\s*\\**\\s*(.+?)\\s*$`, "im"))?.[1];
+  if (at < 0 && !/^\s*(?:[-*]\s+)?\**(Status|Commit|Outcome|Verdict)\**:/im.test(text)) return undefined;
+  const field = (name: string) => block.match(new RegExp(`^\\s*(?:[-*]\\s+)?\\**${name}\\**:\\s*\\**\\s*(.+?)\\s*$`, "im"))?.[1];
 
   const status = field("Status")?.toLowerCase().match(/^(done|partial|blocked)\b/)?.[1] as Handoff["status"];
   const commit = field("Commit")?.match(/\b([0-9a-f]{7,40})\b/i)?.[1]?.toLowerCase();

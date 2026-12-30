@@ -61,48 +61,69 @@
   <section id="center">
     <nav class="tabs">
       <button type="button" data-view="office" class="tab active">Studio</button>
-      <button type="button" data-view="board" class="tab">Board</button>
+      <button type="button" data-view="inbox" class="tab">Inbox <span id="inbox-count" class="count" hidden></span></button>
       <button type="button" data-view="jobs" class="tab">Jobs</button>
     </nav>
 
     <div id="view-office" class="view office">
-      <canvas id="office-canvas" hidden></canvas>
-      <div id="office-tooltip" class="office-tooltip" hidden></div>
     </div>
 
-    <div id="view-board" class="view" hidden>
+    <div id="view-inbox" class="view" hidden>
       <div class="board-tools">
+        <details>
+          <summary>New task</summary>
+          <form id="task-form" class="card stack">
+            <div class="row">
+              <label>Project <select name="project" required></select></label>
+              <label>Role <select name="role" required></select></label>
+              <label>Priority <select name="priority"><option value="normal">normal</option><option value="high">high</option><option value="low">low</option></select></label>
+            </div>
+            <div class="row">
+              <label>Where <select name="placement"><option value="fixed">This project's computer</option><option value="any">Any computer with this repository</option></select></label>
+              <label>Starts <select name="status"><option value="ready">As soon as it can</option><option value="proposed">After I approve it</option></select></label>
+              <label>When done <select name="autonomyTier"><option value="L1">I check the result</option><option value="L0">Finish it (research, drafts)</option></select></label>
+            </div>
+            <label>After these tasks <select name="dependsOn" multiple size="3"></select></label>
+            <input name="title" placeholder="Task title" required />
+            <textarea name="brief" rows="4" placeholder="What to do, and how we'll know it's done"></textarea>
+            <button>Add task</button>
+            <p class="muted small">A task starts by itself once the tasks it comes after are accepted and a computer has room, and it is given their results. Tasks that don't depend on each other run in parallel.</p>
+          </form>
+        </details>
         <details>
           <summary>Ask the Producer to plan</summary>
           <form id="plan-form" class="card stack">
             <label>Project <select name="project" required></select></label>
             <textarea name="goal" rows="3" placeholder="Goal, e.g. &quot;Add a double jump that feels good, with tests&quot;" required></textarea>
             <button>Plan it</button>
-            <p class="muted">The Producer reads the project and proposes cards, each assigned to a role. You approve them before anything starts.</p>
-          </form>
-        </details>
-        <details>
-          <summary>New card</summary>
-          <form id="card-form" class="card stack">
-            <div class="row">
-              <label>Project <select name="project" required></select></label>
-              <label>Role <select name="role" required></select></label>
-              <label>Priority <select name="priority"><option value="normal">normal</option><option value="high">high</option><option value="low">low</option></select></label>
-            </div>
-            <input name="title" placeholder="Card title" required />
-            <textarea name="body" rows="4" placeholder="What to do, and acceptance criteria"></textarea>
-            <button>Add to backlog</button>
+            <p class="muted">The Producer reads the project and proposes tasks, with what depends on what. You approve them before anything starts.</p>
           </form>
         </details>
       </div>
-      <div id="board" class="board"></div>
+      <div id="inbox" class="inbox"></div>
     </div>
 
     <div id="view-jobs" class="view" hidden>
     <details id="routing-box" class="card routing-box">
       <summary><strong>Model routing by role</strong> <span id="routing-summary" class="muted small"></span></summary>
-      <p class="muted small">Assign a default runtime instance and model per role. Applies to new jobs, board cards, reviews, and desk chat unless overridden.</p>
+      <p class="muted small">Assign a default runtime instance and model per role. Applies to new jobs, tasks, reviews, and desk chat unless overridden.</p>
       <div id="routing-table" class="routing-table"></div>
+    </details>
+    <details id="kit-box" class="card routing-box">
+      <summary><strong>Make a kit from your tools</strong> <span class="muted small">skills and MCP servers on this computer, as a library you can equip</span></summary>
+      <form id="kit-form" class="stack">
+        <div class="row"><input name="name" required placeholder="Name, e.g. web-research"><input name="description" placeholder="When to use it"></div>
+        <div class="row">
+          <label class="stack small">Skills <select name="skills" multiple size="6"></select></label>
+          <label class="stack small">MCP servers <select name="mcp" multiple size="6"></select></label>
+        </div>
+        <div class="row"><button>Make kit</button> <span id="kit-result" class="muted small"></span></div>
+      </form>
+    </details>
+    <details id="leaderboard-box" class="card routing-box">
+      <summary><strong>What works best</strong> <span id="leaderboard-summary" class="muted small"></span></summary>
+      <p class="muted small">Your star ratings, per category, for each setup (role, runtime and model). Few ratings pull toward the category's average, so one lucky job doesn't top the list. Use it to pick routing above.</p>
+      <div id="leaderboard"></div>
     </details>
     <form id="job-form" class="card stack">
       <h2>New job</h2>

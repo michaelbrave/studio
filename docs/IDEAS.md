@@ -392,6 +392,8 @@ tasks to departments". Hosted tools were rejected: "I don't want to just use tre
 Producer that proposes cards (Stage 1, 2026-10-28). From 2026-11-14 the Studio Manager owns the
 board (IDEA-020).
 
+**Updates:** 2026-12-29: superseded by IDEA-032. The board is removed; tasks in SQLite, shown in the Inbox, are the one work model.
+
 ### IDEA-015 — Guardrails by allowlist, and cross-checks on the other harness
 
 **Recorded:** 2026-11-15 · **Decided:** 2026-10-28 and 2026-10-29 · **Status:** Adopted
@@ -625,6 +627,8 @@ replacing them (`packages/kits/src/compile.ts`), so agents dispatched by Studio 
 
 **Result:** `apps/hub/src/tasks.ts`, `apps/hub/src/hub.ts`, `apps/hub/src/t3Worker.ts`, `apps/hub/src/desk.ts`, `apps/hub/src/server.ts`, `kits/guardrails/kit.yaml`, `apps/hub/test/p2-autonomy-reserve.test.ts`. Shipped.
 
+**Updates:** 2026-12-29: the DAG gets its UI, dependency results, any-machine placement and Producer proposals in IDEA-032.
+
 ### IDEA-027 — Multi-department architecture and domain packs (Game Studio, Marketing, Core)
 
 **Recorded:** 2026-12-03 · **Status:** Shipped
@@ -640,6 +644,8 @@ replacing them (`packages/kits/src/compile.ts`), so agents dispatched by Studio 
 
 **Result:** `apps/hub/src/departments.ts`, `packages/kits/src/schema.ts`, `roles/worker/*`, `roles/researcher/*`, `kits/guardrails-read/*`, `packs/marketing/**`, `apps/hub/src/workflow.ts`, `apps/hub/test/p3-departments-packs.test.ts`. Shipped.
 
+**Updates:** 2026-12-29: `game.points` is removed, and rating categories are a plain `ratings` field. Game roles and kits moved to `packs/game-studio` (IDEA-035).
+
 ### IDEA-028 — Command Code via stock T3 Local ACP (two instances) and per-role model routing
 
 **Recorded:** 2026-12-04 · **Status:** Shipped
@@ -654,6 +660,8 @@ replacing them (`packages/kits/src/compile.ts`), so agents dispatched by Studio 
 **Tradeoffs:** Rejected forking T3 Code to add a custom first-party driver—T3's generic local ACP driver avoids maintaining a fork, though ACP instances do not expose T3's built-in subscription usage meters. Separate credentials for `commandcode-api` are configured in T3's per-instance environment (`COMMAND_CODE_API_KEY`) so secrets stay out of Studio's repository and config.
 
 **Result:** `packages/kits/src/schema.ts`, `packages/kits/src/compile.ts`, `apps/hub/src/tiers.ts`, `apps/hub/src/access.ts`, `apps/hub/src/hub.ts`, `apps/hub/src/desk.ts`, `apps/hub/src/mcp.ts`, `apps/hub/src/server.ts`, `apps/web/index.html`, `apps/web/app.js`, `apps/web/chat.js`, `apps/web/hire.js`, `apps/web/style.css`, `packages/kits/test/kits.test.ts`, `apps/hub/test/commandcode.test.ts`. Shipped.
+
+**Updates:** 2026-12-29: `studio commandcode setup` writes the instance with each machine's own paths, and `studio doctor` checks it (IDEA-034).
 
 ## Conversation sources
 
@@ -748,6 +756,191 @@ The [guide](LIVE-OFFICE.md) links vendor references and describes limits.
 
 **Result:** [Compiler](../packages/kits/src/compile.ts), [gateway](../apps/hub/src/mcpGateway.ts),
 [staff library](../apps/hub/src/staff.ts) and [integration tests](../apps/hub/test/specialists.test.ts).
+
+### IDEA-031 — Follow T3's releases instead of a fixed pin, with a check and rollback
+
+**Recorded:** 2026-12-29 · **Status:** Implemented in the working tree · **Relationship:** Original contribution; changes the fixed T3 pin described in README and UPSTREAM.md
+
+**Sources and contributors:** Mike asked on 2026-12-29, while setting up a new Omarchy
+machine, that Studio "update what studio uses, and make it so it sort of always updates
+over time". Claude Code (Opus 5.5) designed and implemented it. The version swap uses T3's
+own `t3 update` and `t3 install` commands; no T3 code was copied.
+
+**Problem:** Studio pinned T3 0.1.3 while T3 had reached 0.1.18 and the T3 desktop app
+updates itself, so the two drifted apart and shared one data folder. The move from 0.1.3
+to 0.1.18 removed 28 MCP tools and added 30; none Studio calls were removed, but nothing
+told us that except reading the diff by hand. A new T3 also answers 503 while it migrates its
+database, and Studio's start-up treated that as ready and failed to pair.
+
+**Decision and reasoning:** Keep `T3_VERSION` as the version a fresh install starts from, and
+let each machine move forward on its own: `studio update` moves T3 to the newest stable
+release, checks it with the list of tools, arguments, RPC methods and orchestration commands
+Studio actually uses ([compat.ts](../packages/t3-bridge/src/compat.ts)), and on failure restores
+the database copy taken while T3 was stopped, switches back, and remembers the failed version so
+it isn't retried automatically. The hub checks every six hours and schedules the update through the
+existing "update when agents finish" path, so an update never interrupts a running agent.
+Local edits in the Studio checkout block the git pull but not the T3 update, because the
+checkout is where Studio is developed. Reasoning about the layering is Claude's.
+
+*Alternatives considered:* always run the newest T3 with no check (rejected: a removed tool
+would break jobs silently); keep a hard pin and bump it by hand (rejected: what the user asked
+to stop doing); a systemd timer outside the hub (rejected: it can't see whether agents are busy,
+and wouldn't work on Windows); bumping `T3_VERSION` in the checkout automatically (rejected:
+it would dirty the working tree, which blocks Studio's own updates).
+
+**Tradeoffs:** The check proves that the interface Studio uses still exists, not that its
+behaviour is unchanged; the unit tests and a real job are still the stronger check after
+large T3 jumps. A rollback loses T3 state written between the backup and the rollback (a few
+minutes, while nothing is running). Support machines (`studio join`) are updated with
+`studio update` there; the main hub does not yet update its workers' T3 for them. A T3 that
+Studio didn't start (the desktop app's, or one you started yourself) is never stopped.
+
+**Result:** [compat.ts](../packages/t3-bridge/src/compat.ts) with
+[tests](../packages/t3-bridge/test/compat.test.ts); T3 release checks and scheduling in
+[updates.ts](../apps/hub/src/updates.ts) and [server.ts](../apps/hub/src/server.ts); `studio update`,
+`studio autoupdate on|off`, the ready-not-just-answering start-up wait and the doctor line in
+[bin/studio.ts](../bin/studio.ts). Verified on Linux on 2026-12-29: 0.1.18 checked in place,
+downgraded to 0.1.3 and upgraded to 0.1.18 again under a running `studio`, and a real Claude
+job launched, found by its marker and read back on 0.1.18. Not yet verified on Windows or macOS.
+
+**Unknowns:** Whether `t3 update` from 0.1.3 skipping the launcher rewrite is a T3 bug or
+intended; Studio works around it with `t3 install` from the new release.
+
+### IDEA-032 — One work model: tasks, orchestrated across machines, with an Inbox
+
+**Recorded:** 2026-12-29 · **Status:** Implemented in the working tree
+**Relationship:** Original contribution; supersedes the markdown board (IDEA-014) and finishes IDEA-026
+
+**Sources and contributors:** Claude Code (Opus 5.5) audited Studio on 2026-12-29 at Mike's
+request and proposed cutting the duplicate work models. Mike replied: "you are right, I forgot to
+mention the orchestration which is a key part of this as well (part of which is orchestrating
+between agents on different machines). I aggree with the rest of your suggestions". Design and
+code by Claude Code.
+
+**Problem:** Studio had three overlapping ways to describe work: markdown board cards in the
+vault, the SQLite task DAG (IDEA-026, with no UI), and direct jobs. The board went unused, the
+DAG was invisible, and a dependency's result never reached the task that depended on it. A task
+was tied to one machine even when the same repository was checked out on several.
+
+**Decision and reasoning:** Keep the task DAG as the single model and put it on screen.
+- The **Inbox** tab has three columns. *Needs you* holds proposed tasks, tasks needing a decision and blocked ones. *Running* also includes ready and backlog tasks. *Done* holds finished ones. You can approve, accept, send back, start over or discard from there, and add tasks with dependencies.
+- A direct job becomes a running task, so everything shows in one place.
+- A finished task's result (status, commit, notes and the agent's final message) goes into the brief of each task that depends on it.
+- A task marked *any machine* runs on the least busy online machine with the same repository. Machines are matched by T3's `repositoryIdentity.canonicalKey`, within `maxPerWorker`. It follows a git-branch dependency to the machine that made the branch.
+- The Producer's plan becomes *proposed* tasks linked by `depends_on`. Autonomy L2 (approve first) now means *proposed* too.
+- The Studio Manager gets three task tools: `studio_tasks`, `studio_add_task` and `studio_task`.
+- Departments stay as orchestration settings.
+
+*Alternatives considered:* keep the board as the human surface and the DAG underneath (rejected: two sources of truth, which is the problem); park the DAG and keep the board (rejected: Mike named orchestration as a core goal); a central scheduler pushing work to idle machines regardless of checkout (rejected: an agent needs the repository locally).
+
+**Tradeoffs:**
+- Cards in existing vaults are no longer read; they stay in the vault's git history.
+- Placement only sees machines whose T3 lists the same repository. A machine without a clone isn't offered work.
+- Following a branch pins a task to that machine even when another one is idle.
+
+**Result:**
+- Hub: `apps/hub/src/tasks.ts`, `hub.ts` (placement, task actions), `workflow.ts`, `server.ts`, `mcp.ts`.
+- UI: the Inbox in `apps/web`.
+- Kit skill: `kits/studio-ops/skills/run-the-tasks`.
+- Tests: `apps/hub/test/orchestration.test.ts`.
+- `apps/hub/src/board.ts` was removed.
+- Verified live on 2026-12-29. A two-task chain ran on a real T3. The second task repeated the codeword it got from the first task's result.
+
+**Updates:** 2026-12-29: handoff parsing also accepts a bold `**Handoff**` heading with bulleted fields, which agents wrote in that live run.
+
+### IDEA-033 — See work run anywhere: sessions report themselves
+
+**Recorded:** 2026-12-29 · **Status:** Implemented in the working tree
+**Relationship:** Original contribution; extends IDEA-029
+
+**Sources and contributors:** Mike's goal from the 2026-12-29 audit request: "I can run things
+from all over and studio will be a visual representation of it". Design and code by Claude Code
+(Opus 5.5). The hook payloads are Claude Code's documented hook events.
+
+**Problem:** Studio only saw agents inside T3 (IDEA-029) or in a hand-written `sessions.json`. A
+Claude Code session in a terminal, on this machine or another, was invisible.
+
+**Decision and reasoning:**
+- `POST /api/report` takes events, not snapshots: start, prompt, tool, waiting, idle and end.
+  - A session's first prompt names it, and the current tool shows as what it is doing.
+  - It sits on its machine's floor when that machine is a worker, and on *External sessions* otherwise.
+  - Idle sessions leave after 30 minutes and silent ones after 6 hours. A "working" one that goes quiet for 10 minutes shows as delayed.
+- `bin/studio-hook.mjs` maps Claude Code hook events to those reports.
+  - It imports nothing from Studio, never blocks the agent, and gives up after one second.
+  - It reports to the main Studio a machine joined, or to the local one.
+- `studio hooks install|remove|status` adds or removes only Studio's entries in `~/.claude/settings.json` and keeps a backup.
+- `studio report` lets any other tool or wrapper report the same way.
+
+*Alternatives considered:* poll each harness's transcript folders (rejected: per-harness parsers and file access on every machine); snapshots like `sessions.json` (rejected: an idle terminal session would vanish between snapshots).
+
+**Tradeoffs:** Sessions you report are read-only in the office. Studio can't steer them. The hook runs on every tool call, which costs about 0.1s of Node start-up. Codex and Command Code have no publisher yet; they can use `studio report`. Installing the hooks is left to the user (`studio hooks install`).
+
+**Result:**
+- `apps/hub/src/watch.ts` (`report`) and `hub.ts` (`report`, floor mapping).
+- `bin/studio-hook.mjs` and `bin/studio.ts` (`hooks`, `report`).
+- `apps/hub/test/report.test.ts`.
+- Verified on 2026-12-29: hook payloads piped through the script showed up in the office, both working and needing you.
+
+### IDEA-034 — Tool libraries you can build and compare
+
+**Recorded:** 2026-12-29 · **Status:** Implemented in the working tree
+**Relationship:** Original contribution; extends IDEA-006, IDEA-007, IDEA-028 and IDEA-030
+
+**Sources and contributors:** Mike (2026-12-29): Studio should "add useful tools/setups and tool
+libraries that can be swapped in as needed as we delegate certain models/agents to certain types
+of tasks". Claude Code (Opus 5.5) proposed and built the pieces below.
+
+**Problem:** Your own skills and MCP servers could only become a kit while you hired someone. The
+ratings leaderboard had an API but no screen. Command Code had to be set up in T3 by copying a
+config that carried another machine's paths (a Windows `node.exe`), so on this Linux laptop T3
+had no Command Code at all.
+
+**Decision and reasoning:**
+- **Make a kit** builds a kit from your skills and MCP servers, or from Studio gateway MCPs, on its own. It is a form on the Jobs tab, `POST /api/kits`, and the `studio_make_kit` tool. Secrets become `${ENV}` placeholders, as when hiring.
+- The Jobs tab shows **What works best**: star averages per category, for each role, runtime and model, pulled toward the category's mean when there are few ratings. Together with the existing role routing panel, it is the "task type → setup" table.
+- `studio commandcode setup` writes T3's `acpRegistry` instance with this machine's Node and Command Code paths. `studio doctor` flags a missing or foreign one.
+
+**Tradeoffs:** A made kit is a copy, so later edits to the original skill aren't picked up. The second Command Code account (`commandcode-api`) still needs its API key set in T3 by hand.
+
+**Result:**
+- `apps/hub/src/staff.ts` (`makeKit`), `hub.ts`, `server.ts` and `mcp.ts`.
+- `apps/hub/src/commandcode.ts` and `bin/studio.ts`, plus the Jobs tab in `apps/web`.
+- Tests: `staff.test.ts` and `commandcode-setup.test.ts`.
+- Command Code was checked against a throwaway T3 0.1.18, which reported it installed and asked for a sign-in. It was then applied to this laptop's T3.
+
+### IDEA-035 — Cut what doesn't serve the goals, and a rule to keep it that way
+
+**Recorded:** 2026-12-29 · **Status:** Implemented in the working tree
+**Relationship:** Original contribution
+
+**Sources and contributors:** Claude Code (Opus 5.5) audit, 2026-12-29; Mike agreed to the cuts
+("I aggree with the rest of your suggestions").
+
+**Problem:** Parts of Studio served the original tycoon framing more than its goals: running
+things from anywhere, seeing them, starting tasks, swappable tool setups and orchestration.
+- Roles carried `game.points`, which nothing read.
+- Game-only roles and kits sat beside the general ones.
+- The 538-line 2D canvas office had to be kept in step with the 3D one.
+- The docs said different things about what was current.
+- Features shipped that no screen or tool could reach (the task DAG, the leaderboard).
+
+**Decision and reasoning:**
+- Roles now say `ratings: [...]`, which is what you rate them on. `game.points` is gone, and `game.categories` is still read for older roles.
+- `game-designer`, `gameplay-programmer`, `creative-director`, `qa-lead` and the `balance` and `playtesting` kits moved to `packs/game-studio`. They load as before, so hired staff keep working.
+- Without WebGL (or with `?flat`), the office is a plain list of who is working on each machine.
+- `HANDOFF.md` was deleted; it said to delete it once captured, and IDEA-026 captured it. `docs/ROADMAP.md` is the short current plan. `PLAN.md` and the stage docs stay as the design history that code comments cite.
+- `AGENTS.md` gains a rule: a feature isn't shipped until a screen or a Studio Manager tool reaches it, and its entry here says which goal it serves.
+- In the same pass, the web UI stops polling while its tab is hidden.
+- Launches carry the Attempt id as T3's `clientRequestId` where T3 offers it (0.1.18 returns the same thread for a repeated id, which was checked live). The title marker remains the fallback.
+
+*Alternatives considered:* delete the game roles (rejected: hired staff and the game department use them); rewrite PLAN.md (rejected: code cites its sections).
+
+**Tradeoffs:** The list view has no tooltips or speech bubbles. Not done in this pass: server-sent updates instead of polling, T3 auto-update driven from the main hub for support machines, and splitting `hub.ts`.
+
+**Result:**
+- `packages/kits/src/schema.ts` and role YAMLs, `packs/game-studio/`.
+- `apps/web/office.js`, `docs/ROADMAP.md`, `AGENTS.md`.
+- `apps/hub/src/dispatch.ts`, `t3Worker.ts`, `apps/hub/test/launch-key.test.ts`.
 
 ## Template for new entries
 

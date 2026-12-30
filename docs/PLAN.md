@@ -1,5 +1,8 @@
 # Studio — a harness of harnesses, shown as a game dev tycoon
 
+> **History.** This is the original design, kept because code comments cite its sections. For what
+> Studio does now and what's next, see [ROADMAP.md](ROADMAP.md); for why, [IDEAS.md](IDEAS.md).
+
 > Working name: **Studio** (placeholder). This is a living plan; edit freely.
 
 ## 1. The idea in one paragraph
@@ -140,7 +143,7 @@ roles/game-designer/            kits/balance/
 ```
 
 ```yaml
-# roles/game-designer/role.yaml
+# packs/game-studio/roles/game-designer/role.yaml
 name: game-designer
 version: "0.1"
 title: Game Designer                       # printed on the hat

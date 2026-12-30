@@ -64,3 +64,12 @@ test("the producer's cards block becomes proposed cards; bad entries are skipped
   assert.equal(cards[1]!.priority, "normal");
   assert.deepEqual(parseCards("no plan"), []);
 });
+
+test("a bold Handoff heading with bulleted fields is read too", async () => {
+  const { parseHandoff } = await import("../src/handoff.ts");
+  assert.deepEqual(parseHandoff("The codeword is X.\n\n**Handoff**\n- Status: done\n- Commit: abc1234\n- Notes for the reviewer: codeword is X"), {
+    status: "done",
+    commit: "abc1234",
+    notes: "codeword is X",
+  });
+});

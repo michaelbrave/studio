@@ -57,17 +57,23 @@ makes anything up. There are no fake progress bars, only states the hub has actu
   CLI's own format, so the same Role works on Claude Code, Codex or OpenCode.
 - **Cross-checks.** When a job finishes, a Code Critic reviews it, on a different harness when one is
   available. It checks the exact commit in its own worktree and runs the tests.
-- **Task board.** A Producer agent reads the project and proposes cards with acceptance criteria.
-  You approve them, start them, and they move through Doing → Review → Done.
+- **Tasks across machines.** Add tasks in the Inbox, or ask the Producer to plan; its tasks wait
+  for your approval. A task can depend on others and gets their results in its brief, and an
+  "any machine" task runs on whichever computer has the repository and room. The Inbox shows
+  what needs you, what's running and what's done.
+- **Work you run yourself shows up too.** `studio hooks install` makes this machine's Claude Code
+  sessions appear in the office (on any machine that joined a main Studio, they report there).
 - **Accept and integrate.** Accepted work is merged into the project by an Integrator job, which
   checks that the merged commit is the one that was reviewed and runs the tests on the result.
 - **Approvals from Studio.** When an agent asks permission, it raises its hand in the office and
   you answer from the job panel. The Guardrails Kit lets routine commands through (git, tests,
   reads), so most jobs never stop to ask.
-- **Ratings, not XP.** Rate finished jobs 1–5 stars. Averages build up per model, harness, Role and
-  Kit, and your notes go into the next agent's briefing.
+- **Ratings, not XP.** Rate finished jobs 1–5 stars. **What works best** on the Jobs tab ranks each
+  role, harness and model per category, and your notes go into the next agent's briefing.
+- **Your own tool libraries.** Make a kit from the skills and MCP servers on your computer, and
+  equip it on any job, task or staff member.
 - **A shared memory you can read.** The vault is a git repository of markdown: job records,
-  project notes, board cards, feedback. Open it in Obsidian.
+  project notes, feedback. Open it in Obsidian.
 - **Discord (optional).** Notifications, a morning brief and approvals through
   [Hermes](docs/discord.md).
 
@@ -75,7 +81,7 @@ makes anything up. There are no fake progress bars, only states the hub has actu
 
 ```
           you ── browser ──▶  Studio hub  (this repo, :4600)
-                              │  jobs, board, Roles/Kits, reviews, ratings, vault
+                              │  jobs, tasks, Roles/Kits, reviews, ratings, vault
                               │
               ┌───────────────┼──────────────────┐   T3's MCP + RPC (paired once)
               ▼               ▼                  ▼
@@ -86,8 +92,9 @@ makes anything up. There are no fake progress bars, only states the hub has actu
 ```
 
 Studio **sits on top of stock T3 and doesn't fork it.** Gaps found in T3 are worked around in
-Studio and offered upstream (see [UPSTREAM.md](UPSTREAM.md)). Studio is tested against the
-T3 version in [`T3_VERSION`](T3_VERSION), and the installer installs exactly that one.
+Studio and offered upstream (see [UPSTREAM.md](UPSTREAM.md)). The installer starts from the
+T3 version in [`T3_VERSION`](T3_VERSION); after that, Studio moves each machine to new T3
+releases once it has checked they still offer everything Studio uses, and goes back if not.
 
 ## Install
 
@@ -146,7 +153,11 @@ Linux, macOS and Windows.
 | `studio service status` | also `start`, `stop`, `restart`, `logs` |
 | `studio pair <name> <address> <code>` | add a T3-only machine as a worker (or use **Add a worker** in the UI) |
 | `studio doctor` | check Node, T3, agent CLIs, ports and paired workers |
-| `studio update` | `git pull`, reinstall packages, restart services |
+| `studio update` | pull new Studio commits (skipped while the checkout has local changes), move T3 to its newest release, check it and roll back if it fails, restart services |
+| `studio autoupdate on\|off` | check every 6 hours and update once agents are idle (on by default) |
+| `studio hooks install` | show this machine's Claude Code sessions in Studio; also `remove`, `status` |
+| `studio report <event> …` | report a session from any other tool (`start`, `prompt`, `tool`, `waiting`, `idle`, `end`) |
+| `studio commandcode setup` | let T3 run Command Code (`cmdc`) on this machine; `studio doctor` checks it |
 | `studio open` | open the UI |
 | `studio test` | tests + type check |
 
@@ -216,15 +227,16 @@ roles/<name>/rules.md    duties and hard rules
 kits/<name>/kit.yaml     what the Kit grants: skills, rules, MCP servers, allowed commands
 ```
 
-Built-in Roles: Software Engineer, Gameplay Programmer, Game Designer, QA Lead, Creative Director,
-Code Critic, Bug Fixer, Producer, Integrator. Built-in Kits: Handoff, Guardrails, Code Review,
-Design Docs, Balance, Playtesting.
+Built-in Roles: General Worker, Software Engineer, Researcher, Code Critic, Bug Fixer, Producer,
+Integrator, Studio Manager, Blender Artist. Built-in Kits: Handoff, Guardrails, Code Review,
+Design Docs, Planning, Studio Ops, Blender. Packs add more: `packs/game-studio` (Game Designer,
+Gameplay Programmer, QA Lead, Creative Director; Balance, Playtesting) and `packs/marketing`.
 
-The game-studio flavour is just the starting cast. Add a folder to make a new one. To see what a
+Add a folder to make a new one, or make a kit from your own tools on the Jobs tab. To see what a
 loadout turns into for a given CLI:
 
 ```sh
-npm run kit:compile -- game-designer --kits handoff,design-docs,balance --provider claude
+npm run kit:compile -- engineer --kits handoff,code-review --provider claude
 ```
 
 ## Principles
@@ -242,9 +254,9 @@ npm run kit:compile -- game-designer --kits handoff,design-docs,balance --provid
 
 Early, and in daily use on two machines (a Linux hub and a Windows worker). Running the hub itself
 on Windows is new and less tested than Linux. Done: the integration with T3, the full
-job loop (plan → work → cross-check → accept → integrate → rate), and the office view in 2D and 3D.
-Next: a heartbeat Project Manager that keeps cards moving, sending a review back with notes,
-integration through pull requests, and more harnesses. The full design and its reasoning is in
+job loop (plan → work → cross-check → accept → integrate → rate), tasks orchestrated across
+machines, and the office view. What's next is in [docs/ROADMAP.md](docs/ROADMAP.md); the reasoning
+behind each decision in [docs/IDEAS.md](docs/IDEAS.md). The original design is
 [docs/PLAN.md](docs/PLAN.md) (code comments cite its sections as "PLAN.md §n"). See [docs/](docs/) for each stage's
 runbook and findings, and [docs/testrun-tetris.md](docs/testrun-tetris.md) for the first real build.
 
@@ -256,8 +268,8 @@ bin/studio, .cmd      launchers that find Node and run it
 install.sh            installer for Linux/macOS (Makefile has shortcuts)
 install.ps1           installer for Windows
 apps/hub/             hub server: jobs and attempts (SQLite), dispatch and recovery, approvals,
-                      cross-checks, board, Producer, integration, ratings, vault, MCP, morning brief
-apps/web/             the UI: Studio (3D office, 2D fallback with ?flat), Board, Jobs
+                      cross-checks, tasks, Producer, integration, ratings, vault, MCP, morning brief
+apps/web/             the UI: Studio (3D office, a list with ?flat), Inbox, Jobs
 packages/t3-bridge/   talks to a worker's T3 over MCP + typed RPC; headless pairing
 packages/kits/        Role/Kit schemas, loadout compiler, worktree overlay
 packages/sim/         turns hub state into an office scene (pure, tested)

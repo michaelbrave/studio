@@ -19,6 +19,4 @@ memory:
   write: ["projects/{project}/inbox/"]
 ui:
   color: "#16a085"
-game:
-  points: [design]
-  categories: [research]
+ratings: [research]

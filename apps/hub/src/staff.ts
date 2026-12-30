@@ -177,7 +177,7 @@ export class Staff {
           permissions: { preset: "workspace-write", deny: ["Bash(git push*)"] },
           kits: { default: [], optional: [] }, // filled in below
           memory: { read: ["studio/", "projects/{project}/", "staff/{staff}/"], write: ["staff/{staff}/", "projects/{project}/inbox/"] },
-          game: { points: ["tech", "polish"], categories: ["quality"] },
+          ratings: ["quality"],
         },
       };
       if (input.duties?.trim()) newRole.rules = input.duties.trim() + "\n";
@@ -235,7 +235,20 @@ export class Staff {
   }
 
   /** Plan a Kit holding the MCP servers and skills picked from this computer. */
-  private async toolsKit(name: string, displayName: string, mcp: string[], skills: string[]) {
+  /**
+   * Make a Kit of your own from MCP servers and skills on this computer (or Studio gateway MCPs,
+   * "studio/<name>"), to equip any role or staff member with. Returns the kit's name.
+   */
+  async makeKit(input: { name: string; title?: string; description?: string; mcp?: string[]; skills?: string[] }): Promise<string> {
+    const base = slug(input.name ?? "");
+    if (!base) throw new Error("A kit needs a name");
+    const kit = await this.toolsKit(base, input.title?.trim() || input.name.trim(), input.mcp ?? [], input.skills ?? [], { exactName: true, description: input.description });
+    if (!kit) throw new Error("Pick at least one skill or MCP server");
+    await kit.write();
+    return kit.name;
+  }
+
+  private async toolsKit(name: string, displayName: string, mcp: string[], skills: string[], opts: { exactName?: boolean; description?: string } = {}) {
     if (!mcp.length && !skills.length) return null;
     const home = dirname(this.dir);
     const found = await discoverTools(this.userHome, home);
@@ -260,7 +273,9 @@ export class Staff {
       if (!s) throw new Error(`skill ${k} was not found on this computer`);
       return s;
     });
-    const kitName = unique(`${name}-tools`, new Set(await subdirs(this.kitsDir)));
+    const taken = new Set(await subdirs(this.kitsDir));
+    if (opts.exactName && taken.has(name)) throw new Error(`You already have a kit called ${name}`);
+    const kitName = opts.exactName ? name : unique(`${name}-tools`, taken);
     const dir = join(this.kitsDir, kitName);
     return {
       name: kitName,
@@ -273,8 +288,8 @@ export class Staff {
           toYaml({
             name: kitName,
             version: "1",
-            title: `${displayName}'s tools`,
-            description: [gateway.length ? "Studio MCP · " + gateway.join(", ") : "", mcp.length ? `MCP: ${mcp.join(", ")}` : "", picked.length ? `Skills: ${picked.map((s) => s.name).join(", ")}` : ""]
+            title: opts.exactName ? displayName : `${displayName}'s tools`,
+            description: opts.description?.trim() || [gateway.length ? "Studio MCP · " + gateway.join(", ") : "", mcp.length ? `MCP: ${mcp.join(", ")}` : "", picked.length ? `Skills: ${picked.map((s) => s.name).join(", ")}` : ""]
               .filter(Boolean)
               .join(". "),
             skills: picked.map((s) => s.name),

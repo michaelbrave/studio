@@ -15,6 +15,4 @@ kits:
 memory:
   read: ["studio/", "projects/{project}/"]
   write: ["projects/{project}/inbox/"]
-game:
-  points: [design]
-  categories: [planning]
+ratings: [planning]

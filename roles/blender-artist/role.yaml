@@ -6,4 +6,4 @@ description: Creates and checks 3D models in Blender.
 runtime: { preferred: claude, fallback: [codex, opencode] }
 permissions: { preset: workspace-write }
 kits: { default: [blender, guardrails, handoff] }
-game: { points: [art, polish], categories: [art] }
+ratings: [art]

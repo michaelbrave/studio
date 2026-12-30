@@ -1,5 +1,7 @@
 # Stage 2: minimal studio
 
+> **History.** A record of this build stage. Current plans are in [ROADMAP.md](ROADMAP.md).
+
 Exit (PLAN.md §11): everyday work can be understood and managed from the studio view; progress
 displays are tied to verified milestones. Validate whether the game view is useful during real work.
 

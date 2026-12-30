@@ -24,8 +24,8 @@ const input = (over: Partial<BriefInput> = {}): BriefInput => ({
   waiting: [],
   toReview: [],
   working: [],
-  proposedCards: 0,
-  board: {},
+  proposedTasks: 0,
+  tasks: {},
   workers: [{ name: "local", online: true }],
   ...over,
 });
@@ -63,11 +63,11 @@ test("what happened is counted once per attempt, from real transitions only", ()
 
 test("the now section lists waiting, review and working, and long lists are cut", () => {
   const many = Array.from({ length: 9 }, (_, i) => ({ roleTitle: "Engineer", jobTitle: `Card ${i}`, worker: "local" }));
-  const text = composeBrief(input({ waiting: many.slice(0, 1), working: many, proposedCards: 3, board: { ready: 2, done: 5, proposed: 3 } }));
+  const text = composeBrief(input({ waiting: many.slice(0, 1), working: many, proposedTasks: 3, tasks: { ready: 2, done: 5, proposed: 3 } }));
   assert.match(text, /🙋 Waiting for you \(1\)/);
   assert.match(text, /🛠️ Working \(9\)[\s\S]*\+3 more/);
-  assert.match(text, /3 proposed cards to approve/);
-  assert.match(text, /Board: 2 ready · 5 done/);
+  assert.match(text, /3 proposed tasks to approve/);
+  assert.match(text, /Tasks: 2 ready · 5 done/);
   assert.ok(composeBrief(input({ working: Array(400).fill(many[0]) })).length <= 1900);
 });
 

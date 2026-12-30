@@ -41,6 +41,9 @@ export interface HubSettings {
   mainKey?: string;
   /** Optional role → provider/model/effort overrides managed from Studio's UI. */
   roleRouting?: Record<string, RoleRoute>;
+  /** Check for new Studio commits and T3 releases every few hours and install them once agents are
+   *  idle (`studio autoupdate on|off`). On unless set to false. */
+  autoUpdate?: boolean;
 }
 
 export async function readSettings(home: string): Promise<HubSettings> {

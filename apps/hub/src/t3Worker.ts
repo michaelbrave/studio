@@ -151,6 +151,8 @@ export interface T3WorkerPortOptions {
 export function t3WorkerPort(worker: T3Worker, opts: T3WorkerPortOptions = {}): WorkerPort {
   return {
     async launch(req) {
+      // Test doubles and older bridges may not know; then the marker alone resolves lost launches.
+      const idempotent = req.launchKey && typeof worker.takesArg === "function" && (await worker.takesArg("t3_thread_launch", "clientRequestId"));
       const launch = await worker.call<{ threadId: string }>("t3_thread_launch", {
         projectId: req.project,
         title: req.title,
@@ -168,6 +170,7 @@ export function t3WorkerPort(worker: T3Worker, opts: T3WorkerPortOptions = {}): 
             }
           : {}),
         ...(req.runtimeMode ? { runtimeMode: req.runtimeMode } : {}),
+        ...(idempotent ? { clientRequestId: req.launchKey } : {}),
         // With a prepare step the thread starts idle; the message follows once the Kit is in place.
         ...(req.prepare ? {} : { message: req.message }),
       });

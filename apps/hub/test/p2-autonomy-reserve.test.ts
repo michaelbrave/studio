@@ -126,10 +126,12 @@ test("P2: SQLite Task DAG promotes dependencies, gates L2 to Inbox, and auto-com
   assert.equal(t3.status, "ready");
 
   await hub.scheduleReadyTasks();
-  // t1 started, t3 routed straight to needs_you (L2 never auto-launches), t2 still waiting on t1
+  // t1 started, t3 waits for approval (L2 never auto-launches), t2 still waiting on t1
   assert.equal(hub.tasks.get(t1.id).status, "running");
   assert.equal(hub.tasks.get(t2.id).status, "backlog");
-  assert.equal(hub.tasks.get(t3.id).status, "needs_you");
+  assert.equal(hub.tasks.get(t3.id).status, "proposed");
+  // Once approved it can start like any other task.
+  assert.equal(hub.tasks.approve(t3.id).status, "ready");
 
   // Complete t1's attempt -> L0 auto-marks done -> t2 promotes to ready!
   const t1Att = hub.tasks.get(t1.id).attempt_id!;
@@ -139,7 +141,6 @@ test("P2: SQLite Task DAG promotes dependencies, gates L2 to Inbox, and auto-com
   assert.equal(hub.tasks.get(t2.id).status, "ready");
 
   const inbox = hub.tasks.inbox();
-  assert.ok(inbox.needsYou.tasks.some((x) => x.id === t3.id));
   assert.ok(inbox.done.tasks.some((x) => x.id === t1.id));
   hub.db.close();
 });

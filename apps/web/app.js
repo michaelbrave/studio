@@ -1,19 +1,19 @@
-// Studio web UI: the office view (office.js), the task board, and the job list and detail panel.
+// Studio web UI: the office view, the Inbox (tasks), and the job list and detail panel.
 
-import * as office2d from "./office.js";
+import * as officeList from "./office.js";
 import { openHire, setupHire } from "./hire.js";
 import { openChatWith, openExistingChat, setupChat } from "./chat.js";
 import { tokenSummary } from "./tokens.js";
 
-// The 3D office (office3d.js) when WebGL works; the flat 2D one otherwise, or with ?flat.
+// The 3D office (office3d.js) when WebGL works; a plain list (office.js) otherwise, or with ?flat.
 const office = await (async () => {
   const gl = document.createElement("canvas").getContext("webgl2");
-  if (!gl || new URLSearchParams(location.search).has("flat")) return office2d;
+  if (!gl || new URLSearchParams(location.search).has("flat")) return officeList;
   try {
     return await import("./office3d.js");
   } catch (e) {
-    console.error("3D office failed to load; using the 2D one", e);
-    return office2d;
+    console.error("3D office failed to load; using the list", e);
+    return officeList;
   }
 })();
 const { mountOffice, setOfficeVisible, updateOffice } = office;
@@ -252,13 +252,20 @@ function render() {
   const projectOptions = projects.map((p) => [`${p.worker}/${p.id}`, `${p.title} (${p.worker})`]);
   setOptions($("#job-form [name=project]"), projectOptions);
   setOptions($("#plan-form [name=project]"), projectOptions);
-  setOptions($("#card-form [name=project]"), projectOptions);
-  setOptions($("#card-form [name=role]"), assignableRoles().map((r) => [r.name, `${r.title} (${r.department})`]));
-  renderBoard(projects);
+  setOptions($("#task-form [name=project]"), projectOptions);
+  setOptions($("#task-form [name=role]"), assignableRoles().map((r) => [r.name, `${r.title} (${r.department})`]));
+  const open = state.tasks.filter((t) => t.status !== "done");
+  const deps = $("#task-form [name=dependsOn]");
+  if (document.activeElement !== deps) {
+    const chosen = new Set([...deps.selectedOptions].map((o) => o.value));
+    deps.replaceChildren(...open.map((t) => h("option", { value: t.id, selected: chosen.has(t.id) }, `${t.title} (${t.status.replace("_", " ")})`)));
+  }
+  renderInbox(projects);
   setOptions($("#job-form [name=role]"), state.roles.map((r) => [r.name, r.title]));
   setOptions($("#job-form [name=staff]"), [["", "Someone new, by role"], ...state.staff.map((m) => [m.name, `${m.displayName} (${roleTitle(m.role)})`])]);
   renderRoleChoice();
   renderRouting();
+  renderLeaderboard();
   if (selectedStaff) renderStaff();
 
   // What needs you shows in the office (above Activity). On the other tabs, the Studio tab counts
@@ -417,6 +424,50 @@ function renderPreview() {
 }
 
 let lastRoutingSig = "";
+let leaderboardAt = 0;
+/** The leaderboard changes only when you rate, so it is fetched when opened and every minute after. */
+async function renderLeaderboard(force = false) {
+  const box = $("#leaderboard-box");
+  if (!box?.open || (!force && Date.now() - leaderboardAt < 60_000)) return;
+  leaderboardAt = Date.now();
+  const board = await api("GET", "/api/leaderboard").catch(() => null);
+  if (!board) return;
+  $("#leaderboard-summary").textContent = board.length ? `${board.length} categor${board.length === 1 ? "y" : "ies"} rated` : "nothing rated yet";
+  $("#leaderboard").replaceChildren(
+    ...(board.length
+      ? board.map((c) =>
+          h("div", { class: "stack" },
+            h("h3", {}, c.category),
+            h("table", { class: "leaderboard" },
+              h("tr", {}, h("th", {}, "Setup"), h("th", {}, "Stars"), h("th", {}, "Ratings")),
+              ...c.bySetup.slice(0, 8).map((r) => h("tr", {}, h("td", {}, r.setup), h("td", {}, `${"★".repeat(Math.round(r.average))} ${r.average.toFixed(1)}`), h("td", {}, String(r.count)))),
+            ),
+          ),
+        )
+      : [h("p", { class: "muted small" }, "Rate finished jobs (the stars on a job card) and the best setups show here.")]),
+  );
+}
+$("#leaderboard-box")?.addEventListener("toggle", () => renderLeaderboard(true));
+
+// Your own skills and MCP servers become a kit: a tool library any role or staff member can equip.
+$("#kit-box")?.addEventListener("toggle", async () => {
+  if (!$("#kit-box").open) return;
+  const o = await api("GET", "/api/hire/options").catch(() => ({ skills: [], mcp: [] }));
+  const fill = (sel, items, label) => $(`#kit-form [name=${sel}]`).replaceChildren(...items.map((x) => h("option", { value: x.name, title: label(x) }, `${x.name} (${x.source})`)));
+  fill("skills", o.skills, (x) => x.description ?? "");
+  fill("mcp", o.mcp, (x) => x.summary ?? "");
+});
+$("#kit-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const picked = (name) => [...f.elements[name].selectedOptions].map((o) => o.value);
+  act(async () => {
+    const { name } = await api("POST", "/api/kits", { name: f.elements.name.value, description: f.elements.description.value, skills: picked("skills"), mcp: picked("mcp") });
+    $("#kit-result").textContent = `Made ${name}. Equip it on a job, a task or a staff member.`;
+    f.reset();
+  });
+});
+
 function renderRouting() {
   const box = $("#routing-box");
   const container = $("#routing-table");
@@ -542,19 +593,14 @@ async function renderLoadoutNotes(body) {
 }
 
 
-// ------------------------------------------------------------------ board
+// ------------------------------------------------------------------ inbox (tasks)
 
-const COLUMNS = [
-  ["proposed", "Proposed"],
-  ["backlog", "Backlog"],
-  ["ready", "Ready"],
-  ["doing", "Doing"],
-  ["review", "Review"],
-  ["done", "Done"],
-  ["blocked", "Blocked"],
-];
 const SUPPORT_ROLES = new Set(["critic", "integrator", "producer"]);
 const assignableRoles = () => state.roles.filter((r) => !SUPPORT_ROLES.has(r.name));
+const TASK_STATUS = {
+  proposed: "proposed: approve?", backlog: "waiting for earlier tasks", ready: "ready to start", running: "running",
+  needs_you: "needs you", blocked: "blocked", done: "done",
+};
 
 async function act(fn) {
   try {
@@ -565,72 +611,77 @@ async function act(fn) {
   }
 }
 
-const openCards = new Set();
+const openTasks = new Set();
 
-function renderBoard(projects) {
-  // A redraw would close an open dropdown; wait until you are done with it.
-  if ($("#board").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
-  const projectTitle = (key) => {
-    const [worker, ...rest] = key.split("/");
-    const p = projects.find((x) => x.worker === worker && x.id === rest.join("/"));
-    return p ? `${p.title} @ ${worker}` : key;
+function renderInbox(projects) {
+  if ($("#inbox").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  const projectTitle = (worker, id) => {
+    const p = projects.find((x) => x.worker === worker && x.id === id);
+    return p ? `${p.title} @ ${worker}` : `${id} @ ${worker}`;
   };
-  const latestAttempt = (card) => {
-    const job = state.jobs.find((j) => j.id === card.jobs.at(-1));
-    return job?.attempts.at(-1);
-  };
-  const cardEl = (c) => {
-    const role = state.roles.find((r) => r.name === c.role);
-    const a = latestAttempt(c);
+  const byId = new Map(state.tasks.map((t) => [t.id, t]));
+  const post = (t, action, body) => act(() => api("POST", `/api/tasks/${t.id}/${action}`, body));
+  const taskEl = (t) => {
+    const role = state.roles.find((r) => r.name === t.role);
     const actions = [];
-    if (c.column === "proposed") {
-      actions.push(h("button", { class: "ok", onclick: () => act(() => api("POST", `/api/cards/${c.id}`, { column: "backlog" })) }, "Approve"));
-      actions.push(h("button", { class: "secondary", onclick: () => act(() => api("POST", `/api/cards/${c.id}/discard`)) }, "Discard"));
+    if (t.status === "proposed") {
+      actions.push(h("button", { class: "ok", onclick: () => post(t, "approve") }, "Approve"));
+      actions.push(h("button", { class: "secondary", onclick: () => post(t, "discard") }, "Discard"));
     }
-    if (["backlog", "ready", "blocked"].includes(c.column) && c.role) {
-      actions.push(
-        h("button", { onclick: () => act(async () => { const { attemptId } = await api("POST", `/api/cards/${c.id}/start`, {}); await openDetail(attemptId); }) }, c.jobs.length ? "Start again" : "Start"),
-      );
+    if (t.status === "needs_you" && t.attempt_id) {
+      actions.push(h("button", { class: "ok", onclick: () => post(t, "accept") }, "Accept"));
+      actions.push(h("button", { onclick: () => {
+        const note = prompt("What should change? The same agent continues in its own thread.");
+        if (note?.trim()) void post(t, "send-back", { note });
+      } }, "Send back"));
     }
-    if (a) actions.push(h("button", { class: "secondary", onclick: () => openDetail(a.id) }, "Open job"));
-    if (!c.role || c.column === "proposed") {
-      const sel = h(
-        "select",
-        { onchange: (e) => act(() => api("POST", `/api/cards/${c.id}`, { role: e.target.value })) },
-        h("option", { value: "" }, "assign role…"),
-        assignableRoles().map((r) => h("option", { value: r.name, selected: r.name === c.role }, r.title)),
-      );
-      actions.push(sel);
-    }
-    actions.push(
-      h(
-        "select",
-        { title: "Move card", onchange: (e) => act(() => api("POST", `/api/cards/${c.id}`, { column: e.target.value })) },
-        COLUMNS.map(([v, label]) => h("option", { value: v, selected: v === c.column }, label)),
-      ),
-    );
+    if (["needs_you", "blocked"].includes(t.status)) actions.push(h("button", { class: "secondary", onclick: () => post(t, "retry") }, "Start over"));
+    if (["backlog", "ready", "blocked"].includes(t.status)) actions.push(h("button", { class: "secondary", onclick: () => post(t, "discard") }, "Discard"));
+    if (t.attempt_id) actions.push(h("button", { class: "secondary", onclick: () => openDetail(t.attempt_id) }, "Open"));
+    const waitingFor = t.depends_on.map((d) => byId.get(d)).filter((d) => d && d.status !== "done").map((d) => d.title);
     return h(
       "div",
-      { class: `kcard ${c.priority}` },
-      h("div", { class: "ttl" }, c.title),
-      role ? h("span", { class: "hatchip", title: role.department }, role.title) : h("span", { class: "meta" }, "unassigned"),
-      h("div", { class: "meta" }, `${projectTitle(c.project)}${c.createdBy !== "you" ? " · proposed by the Producer" : ""}`),
-      a ? h("div", { class: "meta" }, badge(a.state), a.verdict ? ` ${a.verdict === "APPROVE" ? "✓ approved" : "✗ changes requested"}` : "") : null,
-      c.body
+      { class: `kcard ${t.priority}` },
+      h("div", { class: "ttl" }, t.title),
+      role ? h("span", { class: "hatchip", title: role.department }, role.title) : null,
+      h("div", { class: "meta" }, `${TASK_STATUS[t.status] ?? t.status} · ${projectTitle(t.worker, t.project)}${t.placement === "any" && !t.attempt_id ? " (or any computer with the repo)" : ""}`),
+      waitingFor.length ? h("div", { class: "meta" }, `after: ${waitingFor.join(", ")}`) : null,
+      t.created_by !== "you" ? h("div", { class: "meta" }, `from ${t.created_by}`) : null,
+      t.brief || t.result
         ? h(
             "details",
-            { open: openCards.has(c.id), ontoggle: (e) => (e.target.open ? openCards.add(c.id) : openCards.delete(c.id)) },
+            { open: openTasks.has(t.id), ontoggle: (e) => (e.target.open ? openTasks.add(t.id) : openTasks.delete(t.id)) },
             h("summary", {}, "details"),
-            h("pre", {}, c.body),
+            t.brief ? h("pre", {}, t.brief) : null,
+            t.result ? h("pre", { class: "result" }, t.result) : null,
           )
         : null,
       h("div", { class: "actions" }, actions),
     );
   };
-  $("#board").replaceChildren(
-    ...COLUMNS.map(([col, label]) => {
-      const cards = state.cards.filter((c) => c.column === col);
-      return h("div", { class: "column" }, h("h3", {}, label, h("span", {}, String(cards.length))), cards.map(cardEl));
+  const columns = [
+    ["Needs you", ["proposed", "needs_you", "blocked"]],
+    ["Running", ["running", "ready", "backlog"]],
+    ["Done", ["done"]],
+  ];
+  const proposed = state.tasks.filter((t) => t.status === "proposed");
+  const needsYou = state.tasks.filter((t) => ["proposed", "needs_you", "blocked"].includes(t.status)).length;
+  $("#inbox-count").hidden = !needsYou;
+  $("#inbox-count").textContent = String(needsYou);
+  $("#inbox").replaceChildren(
+    ...columns.map(([label, statuses]) => {
+      let tasks = state.tasks.filter((t) => statuses.includes(t.status));
+      if (label === "Done") tasks = tasks.sort((a, b) => b.updated_at - a.updated_at).slice(0, 30);
+      return h(
+        "div",
+        { class: "column" },
+        h("h3", {}, label, h("span", {}, String(tasks.length))),
+        label === "Needs you" && proposed.length > 1
+          ? h("button", { class: "ok mini", onclick: () => act(async () => { for (const t of proposed) await api("POST", `/api/tasks/${t.id}/approve`); }) }, `Approve all ${proposed.length} proposed`)
+          : null,
+        tasks.map(taskEl),
+        tasks.length ? null : h("p", { class: "muted small" }, label === "Needs you" ? "Nothing waiting for you." : "None."),
+      );
     }),
   );
 }
@@ -998,8 +1049,11 @@ for (const tab of document.querySelectorAll(".tab")) {
     for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
     for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== `view-${tab.dataset.view}`;
     setOfficeVisible(tab.dataset.view === "office");
+    if (location.hash !== `#${tab.dataset.view}`) history.replaceState(null, "", tab.dataset.view === "office" ? location.pathname + location.search : `#${tab.dataset.view}`);
   });
 }
+// A link to a tab (…/#inbox, …/#jobs) opens it.
+document.querySelector(`.tab[data-view="${location.hash.slice(1)}"]`)?.click();
 setupHire({
   h,
   api,
@@ -1013,21 +1067,26 @@ setupHire({
 });
 $("#hire-button").addEventListener("click", () => openHire());
 setupChat({ h, api, toast, getState: () => state, onChange: () => void refresh() });
-if (office === office2d) {
-  $("#office-canvas").hidden = false;
-  mountOffice($("#office-canvas"), { tooltip: $("#office-tooltip"), onSelect: (attemptId) => openDetail(attemptId), onHire: openHire, onChat: openChatWith });
+if (office === officeList) {
+  mountOffice($("#view-office"), { onSelect: (attemptId) => openDetail(attemptId) });
 } else {
-  $("#office-canvas").remove();
   mountOffice($("#view-office"), { onSelect: (attemptId) => openDetail(attemptId), onHire: openHire, onChat: openChatWith, onRestart: restart, t3Url: t3UrlOf });
 }
 setOfficeVisible(true);
 onSubmit($("#plan-form"), async (d) => {
   const [worker, ...rest] = d.project.split("/");
   const { attemptId } = await api("POST", "/api/plan", { worker, project: rest.join("/"), goal: d.goal });
-  toast("The Producer is planning; proposed cards will appear in the Proposed column.", true);
+  toast("The Producer is planning; its proposed tasks will appear in the Inbox under Needs you.", true);
   await openDetail(attemptId);
 });
-onSubmit($("#card-form"), (d) => api("POST", "/api/cards", d));
+onSubmit($("#task-form"), (d) => {
+  const [worker, ...rest] = d.project.split("/");
+  const dependsOn = [...$("#task-form [name=dependsOn]").selectedOptions].map((o) => o.value);
+  return api("POST", "/api/tasks", {
+    worker, project: rest.join("/"), title: d.title, brief: d.brief, role: d.role, priority: d.priority,
+    placement: d.placement, status: d.status, autonomyTier: d.autonomyTier, dependsOn, background: false,
+  });
+});
 $("#job-form [name=provider]").addEventListener("change", renderRoleChoice);
 $("#job-form [name=model]").addEventListener("change", renderPreview);
 $("#job-form [name=project]").addEventListener("change", renderRoleChoice);
@@ -1173,7 +1232,11 @@ async function checkUpdate() {
     updateCancel.hidden = !result.scheduled;
     watchingUpdate = result.scheduled || result.running;
     updateButton.textContent = updateAvailable ? "Update available — update now?" : "Check for updates";
-    updateStatus.textContent = result.running ? "Update running…" : result.scheduled ? "Update scheduled; new jobs will wait. Active chats and approvals must finish first." : result.blocked ?? (result.available ? "" : "Studio is up to date.");
+    const t3 = result.t3?.installed
+      ? ` T3 ${result.t3.installed}${result.t3.available ? `: ${result.t3.latest} is out.` : result.t3.failed ? ` (${result.t3.failed} failed Studio's check, so it stays).` : " is current."}`
+      : "";
+    const auto = result.autoUpdate ? " Auto-update is on." : " Auto-update is off (studio autoupdate on).";
+    updateStatus.textContent = result.running ? "Update running…" : result.scheduled ? "Update scheduled; new jobs will wait. Active chats and approvals must finish first." : (result.blocked ?? (result.available ? "" : "Studio is up to date.")) + t3 + auto;
   } catch (e) { updateStatus.textContent = `Update check failed: ${e.message}`; }
   finally { updateButton.disabled = false; }
 }
@@ -1228,12 +1291,16 @@ setInterval(async () => {
 }, 5000);
 
 await refresh();
-setInterval(async () => {
+// A tab you aren't looking at doesn't poll; it catches up the moment you come back.
+const poll = async () => {
+  if (document.hidden) return;
   if (Date.now() - syncedAt > 10000) showStale();
   if (polling) return;
   polling = true;
   try { await refresh(); } finally { polling = false; }
-}, 2000);
+};
+setInterval(poll, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { syncedAt = Date.now(); void poll(); } });
 void loadUsage();
 // The hub answers from its last reading, so this is cheap; it also moves the countdowns along.
 setInterval(loadUsage, 30_000);

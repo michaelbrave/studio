@@ -7,9 +7,9 @@ Hiring is the last resort. Every extra agent is another desk to watch and anothe
 
 1. Call `studio_catalog`. Look at `staff`: each has a `role` and `busy`.
 2. Someone already in the right role and **not busy**: give them the job (`studio_start_job`
-   with `staff`, or `studio_start_card`). Do not offer a new hire.
+   with `staff`, or `studio_add_task`). Do not offer a new hire.
 3. Someone in the right role but **busy**: say who and on what, and offer to queue the work as a
-   card (`studio_add_card`, column `ready`) so they pick it up next. Only offer a second hire in
+   task (`studio_add_task`) so they pick it up next. Only offer a second hire in
    that role if the user wants the two jobs running at the same time.
 4. Someone in a **close** role (an Engineer for a small gameplay fix, a QA Lead for a test plan)
    with the right Kits: suggest them before a new hire, and say why.

@@ -96,7 +96,7 @@ function describe(a: AttemptView, detail?: string): string {
         const v = a.verdict === "APPROVE" ? "approved it" : a.verdict ? "asked for changes" : "finished the review";
         return `🔍 ${who} ${v}: ${job}${where}`;
       }
-      if (a.jobKind === "planning") return `🗂️ ${who} proposed cards: ${job}${where}. Approve them on the Board.`;
+      if (a.jobKind === "planning") return `🗂️ ${who} proposed tasks: ${job}${where}. Approve them in the Inbox.`;
       if (a.jobKind === "integration") return `🔀 ${who} finished integrating ${job}${where}`;
       return `✅ ${who} finished ${job}${where}. Ready for your review.`;
     case "failed":

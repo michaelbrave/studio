@@ -88,6 +88,22 @@ dedicated T3 worker account with a clean harness profile and only Studio-managed
 specialist tools. Existing conversations retain their own context. Root checkout
 jobs skip kit files and refuse staff, explicit kits and MCP grants.
 
+## Show sessions you run yourself
+
+Agent sessions Studio didn't start can report themselves, from this machine or any other.
+
+- **Claude Code:** run `studio hooks install` on the machine. Its sessions then appear on that
+  machine's floor, or on *External sessions* if it isn't a worker. A session is named by its first
+  prompt and shows the tool it is using. One waiting for permission raises its hand.
+- On a machine that ran `studio join`, reports go to the main Studio. On a machine without Studio,
+  copy `bin/studio-hook.mjs` there and set `STUDIO_URL` (and `STUDIO_KEY` when the main needs the
+  access key).
+- **Anything else:** call `studio report <start|prompt|tool|waiting|idle|end> --source <name> --id <session> --project <name>`,
+  or `POST /api/report` with the same fields plus `machine`.
+
+Reported sessions are read-only. They leave the office when they end, after 30 idle minutes, or
+after 6 silent hours. `studio hooks remove` takes Studio's hooks out again and leaves your own.
+
 ## Publish a read-only status feed
 
 An external adapter can replace `STUDIO_HOME/sessions.json` atomically with a JSON

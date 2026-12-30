@@ -20,7 +20,7 @@ export type Bubble = "dots" | "exclamation" | "question" | "sleep" | "star" | "c
 
 export interface SceneInput {
   now: number;
-  observed?: Array<{ id: string; worker: string; title: string; projectName: string; source: string; provider: string; model: string; state: string; status: string; stale: boolean }>;
+  observed?: Array<{ id: string; worker: string; title: string; projectName: string; source: string; provider: string; model: string; state: string; status: string; stale: boolean; doing?: string | null }>;
   workers: Array<{ name: string; online: boolean; error: string | null; local: boolean }>;
   roles: Array<{ name: string; title: string; department: string }>;
   kits: Array<{ name: string; title: string; widget: string }>;
@@ -49,7 +49,8 @@ export interface SceneInput {
       seen_at?: number | null;
     }>;
   }>;
-  cards: Array<{ id: string; title: string; column: string; role: string; project: string }>;
+  /** Tasks, shown on each floor's wall board; `project` is "<worker>/<projectId>". */
+  tasks: Array<{ id: string; title: string; status: string; role: string; project: string }>;
   /** Latest activity per running Attempt, if the hub has read it. */
   activity: Record<string, { kind: string; title: string | null }>;
   /** Hired staff. Those with no job in the office sit at a desk on their home machine's floor. */
@@ -99,7 +100,7 @@ export interface Scene {
   agents: Agent[];
   /** Finished work waiting for your accept or reject, whether or not its agent is still at a desk. */
   toReview: Array<{ attemptId: string; jobId: string; jobTitle: string; name: string | null; roleTitle: string }>;
-  /** Cards pinned to the wall, by column; `project` is "<worker>/<projectId>". */
+  /** Tasks pinned to the wall board, by column; `project` is "<worker>/<projectId>". */
   wall: Record<string, Array<{ id: string; title: string; role: string; project: string }>>;
   /** Desk assignments to pass back in next time, so agents keep their desks. */
   seats: Record<string, number>;
@@ -193,13 +194,16 @@ export function present(job: JobIn, a: AttemptIn, now: number): boolean {
 }
 
 /** What a finished agent's hover line says: only work waits for your review. */
+/** The wall board's columns for task statuses. */
+const WALL_COLUMN: Record<string, string> = { running: "doing", needs_you: "review" };
+
 function doneStatus(job: JobIn, a: AttemptIn): string {
   const verdict = a.verdict ? (a.verdict === "APPROVE" ? "approved" : "changes requested") : null;
   switch (job.kind) {
     case "review":
       return verdict ? `cross-check done: ${verdict}` : "cross-check done";
     case "planning":
-      return "plan done: cards are on the Board";
+      return "plan done: proposed tasks are in the Inbox";
     case "integration":
       return "integration done";
     default:
@@ -286,7 +290,7 @@ export function buildScene(input: SceneInput, previousSeats: Record<string, numb
       attemptId: s.id, jobId: "", staff: null, name: s.title, jobTitle: s.title, floor: s.worker, desk,
       visiting: null, role: "observer", roleTitle: s.projectName, department: s.source,
       harness: { provider: s.provider, vendor: s.source, label: s.provider, color: "#368c92" },
-      model: s.model, kits: [], pose, bubble: bubbleFor(pose), status: s.stale ? "sync delayed" : STATUS[pose], doing: null, look: hash(s.id),
+      model: s.model, kits: [], pose, bubble: bubbleFor(pose), status: s.stale ? "sync delayed" : STATUS[pose], doing: pose === "working" && s.doing ? s.doing.slice(0, 60) : null, look: hash(s.id),
     }) });
   }
   for (const m of input.staff ?? []) {
@@ -350,7 +354,10 @@ export function buildScene(input: SceneInput, previousSeats: Record<string, numb
   }
 
   const wall: Scene["wall"] = {};
-  for (const c of input.cards) (wall[c.column] ??= []).push({ id: c.id, title: c.title, role: c.role, project: c.project });
+  for (const t of input.tasks) {
+    const column = WALL_COLUMN[t.status] ?? t.status;
+    (wall[column] ??= []).push({ id: t.id, title: t.title, role: t.role, project: t.project });
+  }
 
   const toReview: Scene["toReview"] = [];
   for (const job of input.jobs) {

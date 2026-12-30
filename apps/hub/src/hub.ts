@@ -36,7 +36,9 @@ import { loadAttemptTokens, readFullTokens, saveAttemptTokens, tokenBreakdown } 
 import { resolveModelForTier } from "./tiers.ts";
 import { loadMcpRegistry, upsertMcpServer, type McpRegistry, type RegistryMcpEntry } from "./mcpRegistry.ts";
 import { McpPool, createSessionGrant, getSessionGrantByAttempt, updateSessionGrant } from "./mcpGateway.ts";
-import { TaskStore, type DeliverableType } from "./tasks.ts";
+import { hostname } from "node:os";
+import type { ReportEvent } from "./watch.ts";
+import { TaskStore, type CreateTaskInput, type DeliverableType, type TaskRow } from "./tasks.ts";
 import { DepartmentStore } from "./departments.ts";
 
 /** Studio runtime name → T3 provider instance id. */
@@ -144,6 +146,9 @@ type Equipped = Awaited<ReturnType<typeof loadLoadout>>;
 function kitServers(loadout: Equipped) {
   return loadout.kits.flatMap(k => k.manifest.gateway ?? []);
 }
+
+/** The floor for sessions on machines that aren't workers (and the file feed's sessions). */
+export const EXTERNAL_FLOOR = "External sessions";
 
 export class Hub {
   launchesPaused = false;
@@ -402,7 +407,7 @@ export class Hub {
         name: r.name,
         title: r.title,
         department: r.department,
-        categories: r.game.categories,
+        categories: r.ratings,
         description: r.description,
         preferred: r.runtime.preferred,
         runtimes: [...new Set([r.runtime.preferred, ...r.runtime.fallback, ...PROVIDERS])],
@@ -505,17 +510,17 @@ export class Hub {
       ...j,
       attempts: (grouped.get(String(j.id)) ?? []).map((a) => ({ ...publicAttempt(a), t3_url: this.threadUrl(a.worker, a.thread_id) })),
     }));
-    const cards = await this.workflow.board.list();
+    const tasks = this.tasks.list();
     const scene = buildScene(
       {
         now: Date.now(),
-        workers: [...workers, ...(observed.some(s => s.readOnly) ? [{ name: "External sessions", local: false, online: feedOk, error: feedOk ? null : "Feed unavailable" }] : [])],
+        workers: [...workers, ...(observed.some(s => s.worker === EXTERNAL_FLOOR) ? [{ name: EXTERNAL_FLOOR, local: false, online: feedOk, error: feedOk ? null : "Feed unavailable" }] : [])],
         observed,
         roles: catalog.roles,
         kits: catalog.kits,
         harnesses: catalog.harnesses,
         jobs: jobsWithAttempts as never,
-        cards,
+        tasks: tasks.map((t) => ({ id: t.id, title: t.title, status: t.status, role: t.role, project: `${t.worker}/${t.project}` })),
         activity: this.activity,
         staff,
       },
@@ -532,7 +537,7 @@ export class Hub {
       departments: this.departments.list(),
       staff,
       jobs: jobsWithAttempts,
-      cards,
+      tasks,
       ratings: this.workflow.ratedAttempts(),
       scene,
     };
@@ -633,9 +638,9 @@ export class Hub {
     targetJob?: string;
     /** "root" runs in the project's own checkout, with no Kit files written there. */
     workspace?: "worktree" | "root";
-    /** The board card this Job works on. Work Jobs without one get a card of their own. */
-    card?: string;
-    /** Who asked for it, for the card ("you", "the Studio Manager"). */
+    /** The task this Job runs (the scheduler links it). Work Jobs without one become a task of their own. */
+    task?: string;
+    /** Who asked for it, for the task ("you", "the Studio Manager"). */
     by?: string;
     /** Autonomous/background job subject to the soft 75% reserve & graceful wrap-up. */
     background?: boolean;
@@ -708,22 +713,6 @@ export class Hub {
       department: deptId,
       deliverableType: input.deliverableType ?? "git_branch",
     });
-    // Every piece of work is on the board, whoever started it, so the board shows what is going on.
-    let card = input.card;
-    if (!card && (input.kind ?? "work") === "work" && !input.reviewsAttempt) {
-      card = (
-        await this.workflow.board.create({
-          title: input.title,
-          project: `${input.worker}/${input.project}`,
-          role,
-          priority: "normal",
-          column: "doing",
-          createdBy: input.by ?? "you",
-          body: input.brief,
-        })
-      ).id;
-    }
-    if (card) await this.workflow.linkCard(card, jobId);
     const attemptId = this.dispatcher.createAttempt(jobId, input.worker, {
       role: loadout.role.manifest.name,
       kits: loadout.kits.map((k) => k.manifest.name),
@@ -772,6 +761,14 @@ export class Hub {
       staff,
     };
     this.db.prepare("INSERT INTO pending_launches (attempt_id, setup) VALUES (?, ?)").run(attemptId, JSON.stringify(setup));
+    // Every piece of work is a task, whoever started it, so the Inbox shows everything going on.
+    if (!input.task && (input.kind ?? "work") === "work" && !input.reviewsAttempt) {
+      this.tasks.adopt({
+        worker: input.worker, project: input.project, title: input.title, brief: input.brief,
+        role: loadout.role.manifest.name, staff: member?.name ?? null, kits: loadout.kits.map((k) => k.manifest.name),
+        department: deptId, background: Boolean(input.background), createdBy: input.by ?? "you", jobId, attemptId,
+      });
+    }
     void this.launchQueued().catch((e) => console.error("queue check failed:", e));
     return { jobId, attemptId };
   }
@@ -1060,6 +1057,8 @@ export class Hub {
       message: `${trimmed}${mcpHint}`,
       clientRequestId: `${a.id}-continue-${n + 1}`,
     });
+    const task = this.tasks.forAttempt(a.id);
+    if (task && task.status !== "running") this.tasks.update(task.id, { status: "running" });
     const after = await conn.t3.call<{ thread: { updatedAt: string } }>("t3_thread_read", { threadId: a.thread_id, limit: 1 });
     this.dispatcher.reopen(a.id, `continued: ${trimmed.slice(0, 80)}`, Date.parse(after.thread.updatedAt));
     return publicAttempt(this.dispatcher.get(a.id));
@@ -1228,6 +1227,16 @@ export class Hub {
     return this.staff.get(name);
   }
 
+  /** A kit of your own skills and MCP servers, to equip any role or staff member with. */
+  async makeKit(input: { name: string; title?: string; description?: string; mcp?: string[]; skills?: string[] }) {
+    if (!this.staff) throw new Error("this hub has no staff folder for kits");
+    const builtIn = (await this.catalog()).kits.map((k) => k.name);
+    if (builtIn.includes(input.name?.trim().toLowerCase())) throw new Error(`There's already a kit called ${input.name}`);
+    const name = await this.staff.makeKit(input);
+    this.catalogCache = undefined;
+    return { name };
+  }
+
   /** What the hire wizard offers: souls, tools found on this computer, and agents to import. */
   async hireOptions() {
     const [souls, tools, agents, registry] = await Promise.all([this.staff?.souls() ?? [], discoverTools(undefined, this.homeDir), discoverAgents(), this.mcpRegistry()]);
@@ -1386,20 +1395,21 @@ export class Hub {
     const ready = this.tasks.readyQueue(10);
     let started = 0;
     for (const task of ready) {
-      const conn = this.workers.get(task.worker);
-      if (!conn?.t3) continue;
-      // Do not launch L2 tasks autonomously; route them to human Inbox first.
+      // L2 tasks never start on their own: they wait in the Inbox for your approval.
       if (task.autonomy_tier === "L2") {
-        this.tasks.update(task.id, { status: "needs_you" });
+        this.db.prepare("UPDATE tasks SET status = 'proposed', autonomy_tier = 'L1', updated_at = ? WHERE id = ?").run(Date.now(), task.id);
         continue;
       }
+      const place = await this.placeTask(task);
+      if (!place) continue; // no machine for it right now; try again next tick
       try {
-        const staff = task.staff ?? (await this.freeStaff(task.role))?.name;
+        if (place.worker !== task.worker || place.project !== task.project) this.tasks.place(task.id, place.worker, place.project);
+        const staff = task.staff ?? (await this.freeStaff(task.role, (m) => m.worker === place.worker))?.name;
         const { jobId, attemptId } = await this.startJob({
-          worker: task.worker,
-          project: task.project,
+          worker: place.worker,
+          project: place.project,
           title: task.title,
-          brief: task.brief || task.title,
+          brief: (task.brief || task.title) + this.tasks.dependencyContext(task),
           ...(staff ? { staff } : { role: task.role }),
           ...(task.kits.length ? { kits: task.kits } : {}),
           ...(task.mcps.length ? { mcps: task.mcps } : {}),
@@ -1409,7 +1419,8 @@ export class Hub {
           department: task.department,
           deliverableType: task.deliverable_type,
           workspace: task.deliverable_type === "git_branch" ? "worktree" : "root",
-          by: "scheduler",
+          task: task.id,
+          by: task.created_by,
         });
         this.tasks.linkRun(task.id, jobId, attemptId);
         started += 1;
@@ -1418,6 +1429,113 @@ export class Hub {
       }
     }
     return started;
+  }
+
+  /**
+   * Which machine a ready task runs on. A fixed task runs where it was created. An `any` task
+   * stays with a git-branch dependency's machine (that's where its branch is); otherwise it goes
+   * to the online machine with the same repository and the fewest agents working.
+   */
+  async placeTask(task: TaskRow): Promise<{ worker: string; project: string } | undefined> {
+    const online = (w: string) => Boolean(this.workers.get(w)?.t3);
+    const pinned = this.tasks.pinnedWorker(task);
+    if (task.placement === "fixed" || pinned === task.worker) return online(task.worker) ? { worker: task.worker, project: task.project } : undefined;
+    const key = await this.repositoryKey(task.worker, task.project);
+    const candidates: Array<{ worker: string; project: string }> = online(task.worker) ? [{ worker: task.worker, project: task.project }] : [];
+    if (key) {
+      for (const [name, conn] of this.workers) {
+        if (name === task.worker || !conn.t3) continue;
+        const match = (await this.projectsOf(name)).find((p) => p.repositoryIdentity?.canonicalKey === key);
+        if (match) candidates.push({ worker: name, project: match.id });
+      }
+    }
+    if (pinned) return candidates.find((c) => c.worker === pinned);
+    const busy = (w: string) =>
+      (this.db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE worker = ? AND state IN ('queued','preparing','running','awaiting_input')").get(w) as { n: number }).n;
+    const roomy = candidates.filter((c) => busy(c.worker) < this.policy.maxPerWorker);
+    return roomy.sort((a, b) => busy(a.worker) - busy(b.worker))[0];
+  }
+
+  private projectCache = new Map<string, { at: number; projects: Array<{ id: string; repositoryIdentity?: { canonicalKey?: string } | null }> }>();
+  private async projectsOf(worker: string) {
+    const hit = this.projectCache.get(worker);
+    if (hit && Date.now() - hit.at < 60_000) return hit.projects;
+    const t3 = this.workers.get(worker)?.t3;
+    if (!t3) return [];
+    const projects = await listProjects<{ id: string; repositoryIdentity?: { canonicalKey?: string } | null }>(t3).catch(() => []);
+    this.projectCache.set(worker, { at: Date.now(), projects });
+    return projects;
+  }
+  private async repositoryKey(worker: string, project: string) {
+    return (await this.projectsOf(worker)).find((p) => p.id === project)?.repositoryIdentity?.canonicalKey ?? undefined;
+  }
+
+  // ---------------------------------------------------------------- task actions (the Inbox)
+
+  createTask(input: CreateTaskInput) {
+    const task = this.tasks.create(input);
+    void this.scheduleReadyTasks().catch((e) => console.error("scheduling failed:", e));
+    return task;
+  }
+
+  approveTask(id: string) {
+    const task = this.tasks.approve(id);
+    void this.scheduleReadyTasks().catch((e) => console.error("scheduling failed:", e));
+    return task;
+  }
+
+  /** Accept a task's result. Its job's result is accepted too, and dependent tasks can start. */
+  acceptTask(id: string) {
+    const task = this.tasks.get(id);
+    if (!task.attempt_id) throw new Error("the task hasn't run yet: approve or retry it instead");
+    if (task.job_id) {
+      const a = this.db.prepare("SELECT * FROM attempts WHERE job_id = ? ORDER BY created_at DESC LIMIT 1").get(task.job_id) as Attempt | undefined;
+      if (a?.state === "result_available") {
+        this.db.prepare("UPDATE jobs SET milestone = 'accepted' WHERE id = ? AND kind = 'work'").run(task.job_id);
+        this.note(a, "you accepted the result");
+      }
+    }
+    const done = this.tasks.accept(id);
+    void this.scheduleReadyTasks().catch((e) => console.error("scheduling failed:", e));
+    return done;
+  }
+
+  /** Send a task's result back with what to change. The same agent continues in its own thread. */
+  async sendBackTask(id: string, note: string) {
+    const task = this.tasks.get(id);
+    if (!task.attempt_id) throw new Error("the task hasn't run yet; edit its brief instead");
+    await this.continueAttempt(task.attempt_id, note);
+    return this.tasks.get(id);
+  }
+
+  /** Try a failed or blocked task again from the start, in a new thread. */
+  retryTask(id: string) {
+    const task = this.tasks.get(id);
+    if (!["needs_you", "blocked"].includes(task.status)) throw new Error(`task ${id} is ${task.status}`);
+    this.db.prepare("UPDATE tasks SET status = 'ready', job_id = NULL, attempt_id = NULL, updated_at = ? WHERE id = ?").run(Date.now(), id);
+    void this.scheduleReadyTasks().catch((e) => console.error("scheduling failed:", e));
+    return this.tasks.get(id);
+  }
+
+  discardTask(id: string) {
+    this.tasks.discard(id);
+  }
+
+  inbox() {
+    return this.tasks.inbox();
+  }
+
+  /**
+   * A session event from a hook or wrapper (`POST /api/report`). It sits on its machine's floor
+   * when that machine is one of the workers, and on the External sessions floor otherwise.
+   */
+  report(ev: ReportEvent) {
+    const machine = String(ev?.machine ?? "").toLowerCase();
+    const floor =
+      machine === hostname().toLowerCase() && this.workers.has("local") ? "local"
+        : [...this.workers.keys()].find((w) => w.toLowerCase() === machine || w.toLowerCase() === machine.replace(/[^a-z0-9-]+/g, "-")) ?? EXTERNAL_FLOOR;
+    const s = this.watch.report(ev, floor);
+    return { ok: true, floor, status: s?.status ?? "ended" };
   }
 
   /**
@@ -1579,9 +1697,8 @@ export class Hub {
       )
       .all() as Array<{ state: string; role: string | null; worker: string; title: string; kind: string; milestone: string | null; reviews_attempt: string | null }>;
     const item = (a: (typeof latest)[number]) => ({ roleTitle: roleTitle(a.role), jobTitle: a.title, worker: a.worker });
-    const cards = await this.workflow.board.list();
-    const board: Record<string, number> = {};
-    for (const c of cards) board[c.column] = (board[c.column] ?? 0) + 1;
+    const tasks: Record<string, number> = {};
+    for (const t of this.tasks.list()) tasks[t.status] = (tasks[t.status] ?? 0) + 1;
     if (!workers) workers = (await this.state()).workers.map((w) => ({ name: w.name, online: w.online }));
     return composeBrief({
       now,
@@ -1590,8 +1707,8 @@ export class Hub {
       waiting: latest.filter((a) => a.state === "awaiting_input").map(item),
       toReview: latest.filter((a) => a.state === "result_available" && a.kind === "work" && !a.reviews_attempt && !a.milestone).map(item),
       working: latest.filter((a) => a.state === "running" || a.state === "preparing").map(item),
-      proposedCards: board.proposed ?? 0,
-      board,
+      proposedTasks: tasks.proposed ?? 0,
+      tasks,
       workers,
     });
   }

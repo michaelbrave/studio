@@ -3,8 +3,9 @@
 //  - a hub restart or worker disconnect never triggers a replacement Attempt by itself;
 //  - anything the hub cannot confirm is shown as status_unknown, not guessed.
 //
-// T3's t3_thread_launch has no retry key, so each launch carries the Attempt's marker in its
-// thread title and an ambiguous launch is resolved by looking for that marker on the worker.
+// Each launch carries the Attempt's id as T3's clientRequestId, so a repeated launch returns the
+// same thread. It also carries the Attempt's marker in its thread title, and an ambiguous launch is
+// resolved by looking for that marker on the worker (older T3s had no retry key).
 
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -32,6 +33,11 @@ export interface LaunchRequest extends LaunchSetup {
   project: string;
   /** Stable per Attempt; lets idempotent T3 calls inside a launch be retried safely. */
   requestKey: string;
+  /**
+   * The same for every launch of one Attempt. T3 (0.1.18+) returns the thread it already made for
+   * a repeated clientRequestId, so a retried launch can't start a second agent.
+   */
+  launchKey?: string;
 }
 
 /** What the hub needs from a worker. The T3 implementation lives in t3Worker.ts. */
@@ -168,6 +174,7 @@ export class Dispatcher {
         message: job.brief,
         project: job.project,
         requestKey: `${a.id}-${a.launch_attempts + 1}`,
+        launchKey: a.id,
       });
       if (setupError) {
         this.db.prepare("UPDATE attempts SET thread_id = ?, kit_delivery = 'Setup failed' WHERE id = ?").run(threadId, id);

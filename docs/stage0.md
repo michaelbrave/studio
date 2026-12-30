@@ -1,5 +1,7 @@
 # Stage 0: integration proof
 
+> **History.** A record of this build stage. Current plans are in [ROADMAP.md](ROADMAP.md).
+
 Exit (PLAN.md §11): lost responses and restarts do not duplicate work; ambiguous execution is
 visible; remote preparation and Kit behavior are verified. Document any required seam before expanding.
 

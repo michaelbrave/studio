@@ -32,7 +32,8 @@ export interface RoleManifest {
   domain?: string;
   tags?: string[];
   ui?: { color?: string };
-  game: { points: string[]; categories: string[] };
+  /** What you rate this role's work on (stars per category); the leaderboard groups by them. */
+  ratings: string[];
 }
 
 export interface KitManifest {
@@ -180,7 +181,8 @@ export function parseRoleManifest(raw: unknown): RoleManifest {
     domain: r.str(root, "domain", "domain"),
     tags: r.list(root, "tags", "tags"),
     ui: { color: r.str(ui, "color", "ui.color") },
-    game: { points: r.list(game, "points", "game.points"), categories: r.list(game, "categories", "game.categories") },
+    // Older roles kept these under game.categories (beside game.points, which nothing used).
+    ratings: root.ratings !== undefined ? r.list(root, "ratings", "ratings") : r.list(game, "categories", "game.categories"),
   });
 }
 
